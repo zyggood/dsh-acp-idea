@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+/**
+ * One-click JetBrains IntelliJ IDEA `~/.jetbrains/acp.json` configurator for `dsh-acp-idea`.
+ *
+ * Safely merges a `DeepSeek Harness (IDEA)` entry into `~/.jetbrains/acp.json`
+ * using absolute `node` and launcher paths (so IDEA never fails on missing Scoop/NVM PATH),
+ * backs up any existing file, and enables `use_idea_mcp: true` by default.
+ *
+ * Usage:
+ *   node bin/setup-idea.mjs [--dry-run] [--name "DeepSeek Harness (IDEA)"]
+ *                           [--provider deepseek-official] [--model deepseek-v4-flash]
+ *                           [--no-idea-mcp] [--trace <path>]
+ *
+ * @module dsh-acp-idea/bin/setup-idea
+ */
+
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { findDshBinPath } from '../lib/dsh-runtime.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const LAUNCHER_PATH = resolve(__dirname, 'dsh-acp-idea.mjs')
+
+function parseArgs(argv) {
+  const opts = {
+    name: 'DeepSeek Harness (IDEA)',
+    runtime: 'cli',
+    provider: 'deepseek-official',
+    model: 'deepseek-v4-flash',
+    useIdeaMcp: true,
+    trace: '',
+    dryRun: false,
+    configPath: join(homedir(), '.jetbrains', 'acp.json'),
+    help: false,
+  }
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '-h' || arg === '--help') opts.help = true
+    else if (arg === '--dry-run') opts.dryRun = true
+    else if (arg === '--no-idea-mcp') opts.useIdeaMcp = false
+    else if (arg === '--runtime' && argv[i + 1]) opts.runtime = argv[++i]
+    else if (arg === '--name' && argv[i + 1]) opts.name = argv[++i]
+    else if (arg === '--provider' && argv[i + 1]) opts.provider = argv[++i]
+    else if (arg === '--model' && argv[i + 1]) opts.model = argv[++i]
+    else if (arg === '--trace' && argv[i + 1]) opts.trace = resolve(argv[++i])
+    else if (arg === '--config' && argv[i + 1]) opts.configPath = resolve(argv[++i])
+  }
+  return opts
+}
+
+const opts = parseArgs(process.argv.slice(2))
+if (opts.help) {
+  console.log(
+    [
+      'dsh-acp-idea-setup — Configure JetBrains IntelliJ IDEA ~/.jetbrains/acp.json',
+      '',
+      'Options:',
+      '  --name <label>      Agent display name in IDEA (default: "DeepSeek Harness (IDEA)")',
+      '  --runtime <mode>    DSH runtime: cli | desktop (default: cli)',
+      '  --provider <id>     Default DSH provider (default: deepseek-official)',
+      '  --model <id>        Default DSH model (default: deepseek-v4-flash)',
+      '  --no-idea-mcp       Disable IDEA built-in MCP server exposure (use_idea_mcp: false)',
+      '  --trace <file>      Enable JSON-RPC trace logging to a file for debugging',
+      '  --config <path>     Custom acp.json path (default: ~/.jetbrains/acp.json)',
+      '  --dry-run           Print the resulting acp.json without writing',
+      '  -h, --help          Show this help',
+    ].join('\n'),
+  )
+  process.exit(0)
+}
+
+const dshBin = findDshBinPath()
+if (!dshBin) {
+  console.error('Warning: @deepseek-ai/dsh was not auto-detected next to this Node binary.')
+  console.error('Ensure @deepseek-ai/dsh is installed or set DSH_BIN in env inside acp.json.')
+}
+
+let existing = {}
+if (existsSync(opts.configPath)) {
+  try {
+    existing = JSON.parse(readFileSync(opts.configPath, 'utf8'))
+    if (typeof existing !== 'object' || existing === null || Array.isArray(existing)) {
+      throw new Error('root must be a JSON object')
+    }
+  } catch (error) {
+    console.error(`Failed to parse existing ${opts.configPath}: ${error.message}`)
+    process.exit(1)
+  }
+}
+
+const args = [LAUNCHER_PATH, '--runtime', opts.runtime, '--provider', opts.provider, '--model', opts.model]
+if (opts.trace) {
+  args.push('--trace', opts.trace)
+}
+
+const entry = {
+  command: process.execPath,
+  args,
+  env: {
+    ...(dshBin ? { DSH_BIN: dshBin } : {}),
+  },
+  use_idea_mcp: opts.useIdeaMcp,
+}
+
+const next = {
+  ...existing,
+  default_mcp_settings: {
+    use_idea_mcp: opts.useIdeaMcp,
+    use_custom_mcp: true,
+    ...(existing.default_mcp_settings ?? {}),
+    ...(opts.useIdeaMcp ? { use_idea_mcp: true } : {}),
+  },
+  agent_servers: {
+    ...(existing.agent_servers ?? {}),
+    [opts.name]: entry,
+  },
+}
+
+const rendered = `${JSON.stringify(next, null, 2)}\n`
+
+if (opts.dryRun) {
+  console.log(`# Dry run — target: ${opts.configPath}`)
+  console.log(rendered)
+  process.exit(0)
+}
+
+mkdirSync(dirname(opts.configPath), { recursive: true })
+if (existsSync(opts.configPath)) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const backupPath = `${opts.configPath}.bak-${stamp}`
+  copyFileSync(opts.configPath, backupPath)
+  console.log(`Backed up existing config to: ${backupPath}`)
+}
+
+writeFileSync(opts.configPath, rendered, 'utf8')
+console.log(`Updated JetBrains ACP config: ${opts.configPath}`)
+console.log(`Registered agent: "${opts.name}"`)
+console.log(`  node:     ${process.execPath}`)
+console.log(`  launcher: ${LAUNCHER_PATH}`)
+console.log(`  dsh bin:  ${dshBin ?? '(auto-discover at runtime)'}`)
+console.log(`  idea mcp: ${opts.useIdeaMcp}`)
+console.log('\nNext step: restart or reopen AI Chat in IntelliJ IDEA and select "' + opts.name + '".')

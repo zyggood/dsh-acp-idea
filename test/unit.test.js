@@ -1,0 +1,435 @@
+/**
+ * Fast unit tests for `dsh-acp-idea` pure bridge modules:
+ * - codec (stop reasons, cursors, workspace validation)
+ * - content (embeddedContext resource/resource_link/image admission, slash-command extraction)
+ * - presentation (ToolCallView / ToolResultView -> ACP kind, title, absolute locations, diffs, MCP fallback)
+ * - plan (todo/write -> ACP plan)
+ * - modes (planMode + permissionPresets -> SessionModeState & setMode)
+ * - permissions (allow_once/allow_always/reject_once/reject_always memory + plan-review question bridge)
+ * - commands (available_commands_update + direct execution)
+ */
+
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { describe, it } from 'node:test'
+import {
+  decodeSessionListCursor,
+  encodeSessionListCursor,
+  isAfterSessionListCursor,
+  turnEndToStopReason,
+} from '../lib/codec.js'
+import { buildAvailableCommandsUpdate, tryExecuteSlashCommand } from '../lib/commands.js'
+import {
+  AcpContentError,
+  admitAcpPrompt,
+  extractPlainSlashCommandLine,
+  formatEmbeddedTextResource,
+  formatResourceLink,
+  supportsAcpImagePrompts,
+} from '../lib/content.js'
+import { AcpModelControl, encodeModelValue } from '../lib/model-control.js'
+import { AcpModeControl, AcpModeError, PLAN_MODE_ID } from '../lib/modes.js'
+import {
+  SessionPermissionMemory,
+  buildApprovalPermissionRequest,
+  buildQuestionPermissionRequest,
+  canBridgeUserQuestion,
+} from '../lib/permissions.js'
+import { todosToAcpPlan } from '../lib/plan.js'
+import {
+  buildToolCallUpdate,
+  buildToolResultUpdate,
+  inferToolKind,
+  normalizeDiffs,
+  normalizeLocations,
+} from '../lib/presentation.js'
+
+describe('codec', () => {
+  it('maps DSH turn end reasons to ACP stopReason', () => {
+    assert.equal(turnEndToStopReason({ kind: 'completed' }), 'end_turn')
+    assert.equal(turnEndToStopReason({ kind: 'max-tokens' }), 'max_tokens')
+    assert.equal(turnEndToStopReason({ kind: 'interrupted' }), 'cancelled')
+    assert.equal(turnEndToStopReason({ kind: 'error' }), 'end_turn')
+  })
+
+  it('round-trips session/list cursors and enforces ordering', () => {
+    const a = { updatedAtMs: 2000, sessionId: 'sess-a' }
+    const b = { updatedAtMs: 1000, sessionId: 'sess-b' }
+    const cursor = encodeSessionListCursor(a)
+    assert.deepEqual(decodeSessionListCursor(cursor), a)
+    assert.equal(isAfterSessionListCursor(b, a), true)
+    assert.equal(isAfterSessionListCursor(a, a), false)
+    assert.throws(() => decodeSessionListCursor('not-valid-base64!!!'))
+  })
+})
+
+describe('content admission (embeddedContext & slash commands)', () => {
+  it('admits IDEA embedded text resource, resource_link, and text in order', async () => {
+    const fakeCtx = { get: () => undefined }
+    const prompt = [
+      { type: 'text', text: 'Explain this method:' },
+      {
+        type: 'resource',
+        resource: {
+          uri: 'file:///project/src/Main.java#L10-L20',
+          mimeType: 'text/x-java-source',
+          text: 'public void run() {}',
+        },
+      },
+      {
+        type: 'resource_link',
+        name: 'Main.java',
+        uri: 'file:///project/src/Main.java',
+        mimeType: 'text/x-java-source',
+      },
+    ]
+
+    const admitted = await admitAcpPrompt(fakeCtx, undefined, prompt, false, new AbortController().signal)
+    assert.equal(admitted.length, 1)
+    assert.equal(admitted[0].type, 'text')
+    assert.ok(admitted[0].text.includes('Explain this method:'))
+    assert.ok(admitted[0].text.includes('<embedded_resource uri="file:///project/src/Main.java#L10-L20"'))
+    assert.ok(admitted[0].text.includes('public void run() {}'))
+    assert.ok(admitted[0].text.includes('[resource_link name="Main.java"'))
+  })
+
+  it('rejects empty prompt and audio blocks cleanly', async () => {
+    const fakeCtx = { get: () => undefined }
+    await assert.rejects(
+      () => admitAcpPrompt(fakeCtx, undefined, [{ type: 'text', text: '   ' }], false, new AbortController().signal),
+      (err) => err instanceof AcpContentError && err.kind === 'invalid',
+    )
+    await assert.rejects(
+      () => admitAcpPrompt(fakeCtx, undefined, [{ type: 'audio', data: '', mimeType: 'audio/wav' }], false, new AbortController().signal),
+      (err) => err instanceof AcpContentError && err.kind === 'invalid',
+    )
+  })
+
+  it('extracts plain single-line slash commands only', () => {
+    assert.equal(extractPlainSlashCommandLine([{ type: 'text', text: ' /compact ' }]), '/compact')
+    assert.equal(extractPlainSlashCommandLine([{ type: 'text', text: '/plan off' }]), '/plan off')
+    assert.equal(extractPlainSlashCommandLine([{ type: 'text', text: 'hello' }]), undefined)
+    assert.equal(extractPlainSlashCommandLine([{ type: 'text', text: '/plan\nsecond line' }]), undefined)
+    assert.equal(
+      extractPlainSlashCommandLine([
+        { type: 'text', text: '/compact' },
+        { type: 'resource_link', name: 'a', uri: 'file:///a' },
+      ]),
+      undefined,
+    )
+  })
+
+  it('formats embedded text and resource link cleanly', () => {
+    assert.match(formatEmbeddedTextResource({ uri: 'file:///a.ts', text: 'const x = 1' }), /<embedded_resource/)
+    assert.match(formatResourceLink({ name: 'a.ts', uri: 'file:///a.ts', title: 'A' }), /title="A"/)
+  })
+})
+
+describe('presentation (native IDEA Diff & Locations)', () => {
+  const cwd = resolve('/workspace/demo')
+
+  it('maps DSH DiffCallView and DiffResultView into ACP diff content and absolute locations', async () => {
+    const fakeEditTool = {
+      presentCall(args) {
+        return {
+          card: 'diff',
+          title: `Edit ${args.file_path}`,
+          diffs: [{ path: args.file_path, oldText: args.old_string, newText: args.new_string }],
+          locations: [{ path: args.file_path, line: 12 }],
+        }
+      },
+      presentResult(args, result) {
+        return {
+          card: 'diff',
+          title: `Edited ${args.file_path}`,
+          diffs: [{ path: args.file_path, oldText: result.meta.before, newText: result.meta.after }],
+        }
+      },
+    }
+    const fakeCtx = {
+      get: (key) => (key === 'tools' ? { get: (n) => (n === 'edit' ? fakeEditTool : undefined) } : undefined),
+    }
+
+    const { update: callUpdate, record } = await buildToolCallUpdate(fakeCtx, {}, cwd, {
+      data: {
+        callId: 'c1',
+        name: 'edit',
+        arguments: JSON.stringify({ file_path: 'src/App.java', old_string: 'v1', new_string: 'v2' }),
+      },
+    })
+
+    assert.equal(callUpdate.sessionUpdate, 'tool_call')
+    assert.equal(callUpdate.kind, 'edit')
+    assert.equal(callUpdate.title, 'Edit src/App.java')
+    assert.deepEqual(callUpdate.locations, [{ path: resolve(cwd, 'src/App.java'), line: 12 }])
+    assert.deepEqual(callUpdate.content, [
+      { type: 'diff', path: resolve(cwd, 'src/App.java'), oldText: 'v1', newText: 'v2' },
+    ])
+
+    const resultUpdate = await buildToolResultUpdate(fakeCtx, {}, cwd, record, {
+      data: {
+        message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }], isError: false },
+        meta: { before: 'int x = 1;', after: 'int x = 2;' },
+      },
+    })
+
+    assert.equal(resultUpdate.sessionUpdate, 'tool_call_update')
+    assert.equal(resultUpdate.status, 'completed')
+    assert.equal(resultUpdate.title, 'Edited src/App.java')
+    assert.deepEqual(resultUpdate.content, [
+      { type: 'diff', path: resolve(cwd, 'src/App.java'), oldText: 'int x = 1;', newText: 'int x = 2;' },
+    ])
+    assert.deepEqual(resultUpdate.locations, [{ path: resolve(cwd, 'src/App.java') }])
+  })
+
+  it('infers sensible kind, title, and locations for IntelliJ MCP tools without presentCall', async () => {
+    const fakeCtx = { get: () => undefined }
+    const { update } = await buildToolCallUpdate(fakeCtx, {}, cwd, {
+      data: {
+        callId: 'c2',
+        name: 'mcp__intellij__get_file_problems',
+        arguments: JSON.stringify({ filePath: 'src/Service.kt', line: 42 }),
+      },
+    })
+    assert.equal(update.kind, 'read')
+    assert.equal(update.title, 'intellij: get_file_problems src/Service.kt')
+    assert.deepEqual(update.locations, [{ path: resolve(cwd, 'src/Service.kt'), line: 42 }])
+    assert.equal(inferToolKind('exit_plan_mode'), 'switch_mode')
+    assert.equal(inferToolKind('pwsh'), 'execute')
+    assert.equal(normalizeLocations([], cwd), undefined)
+    assert.equal(normalizeDiffs([], cwd).length, 0)
+  })
+})
+
+describe('plan (todo/write -> ACP plan)', () => {
+  it('maps todo items to ACP plan entries with priority and status', () => {
+    const plan = todosToAcpPlan([
+      { content: 'Inspect codebase', status: 'completed' },
+      { content: 'Implement ACP bridge', status: 'in_progress' },
+      { content: 'Run tests', status: 'pending' },
+    ])
+    assert.equal(plan.sessionUpdate, 'plan')
+    assert.deepEqual(plan.entries, [
+      { content: 'Inspect codebase', priority: 'medium', status: 'completed' },
+      { content: 'Implement ACP bridge', priority: 'high', status: 'in_progress' },
+      { content: 'Run tests', priority: 'medium', status: 'pending' },
+    ])
+  })
+})
+
+describe('modes (planMode + permissionPresets)', () => {
+  it('exposes friendly modes and switches cleanly between Code and Plan', () => {
+    let planActive = false
+    let currentPreset = 'workspace-write'
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'planMode') {
+          return {
+            get: () => ({ active: planActive }),
+            set: (_agent, active) => {
+              planActive = active
+              return 'committed'
+            },
+          }
+        }
+        if (k === 'permissionPresets') {
+          return {
+            catalog: () => ({
+              options: [
+                { value: 'workspace-write', name: 'workspace-write' },
+                { value: 'read-only', name: 'read-only' },
+                { value: 'danger-full-access', name: 'danger-full-access' },
+              ],
+            }),
+            current: () => currentPreset,
+            set: (_session, preset) => {
+              currentPreset = preset
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const ctrl = new AcpModeControl(fakeCtx, { session: {} })
+    const initial = ctrl.state()
+    assert.equal(initial.currentModeId, 'workspace-write')
+    assert.deepEqual(
+      initial.availableModes.map((m) => m.id),
+      ['workspace-write', 'plan', 'read-only', 'danger-full-access'],
+    )
+    assert.equal(initial.availableModes[0].name, 'Code')
+
+    assert.equal(ctrl.setMode(PLAN_MODE_ID), PLAN_MODE_ID)
+    assert.equal(planActive, true)
+    assert.equal(ctrl.state().currentModeId, PLAN_MODE_ID)
+
+    assert.equal(ctrl.setMode('danger-full-access'), 'danger-full-access')
+    assert.equal(planActive, false)
+    assert.equal(currentPreset, 'danger-full-access')
+
+    assert.throws(() => ctrl.setMode('nonexistent'), AcpModeError)
+  })
+})
+
+describe('permissions & plan-review question bridge', () => {
+  it('remembers allow_always and reject_always per session', () => {
+    const mem = new SessionPermissionMemory()
+    assert.equal(mem.check('pwsh'), undefined)
+    assert.equal(mem.applyOutcome('pwsh', { outcome: 'selected', optionId: 'allow-always' }), 'allowed-once')
+    assert.equal(mem.check('pwsh'), 'allowed-once')
+    assert.equal(mem.applyOutcome('edit', { outcome: 'selected', optionId: 'reject-always' }), 'rejected')
+    assert.equal(mem.check('edit'), 'rejected')
+  })
+
+  it('builds rich approval request and bridges exit_plan_mode plan-review', () => {
+    const req = buildApprovalPermissionRequest(
+      'sess-1',
+      { toolName: 'edit', callId: 'call-1', reason: 'Outside sandbox' },
+      {
+        title: 'Edit Main.java',
+        kind: 'edit',
+        locations: [{ path: '/project/Main.java' }],
+        content: [{ type: 'diff', path: '/project/Main.java', oldText: 'a', newText: 'b' }],
+      },
+    )
+    assert.equal(req.options.length, 4)
+    assert.equal(req.toolCall.kind, 'edit')
+    assert.equal(req.toolCall.content[0].type, 'diff')
+
+    const planQ = {
+      questions: [
+        {
+          id: 'plan-review',
+          question: 'Approve this plan?',
+          detail: '# Refactor Plan\n1. Split module',
+          options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+          intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan' },
+        },
+      ],
+    }
+    assert.equal(canBridgeUserQuestion(planQ), true)
+    const bridged = buildQuestionPermissionRequest('sess-1', planQ)
+    assert.equal(bridged.params.toolCall.title, 'Review implementation plan')
+    assert.equal(bridged.params.options[0].kind, 'allow_once')
+    assert.equal(bridged.params.options[1].kind, 'reject_once')
+    assert.equal(bridged.labelByOptionId.get('opt-0'), 'Approve')
+  })
+})
+
+describe('commands bridge', () => {
+  it('maps DSH commands to available_commands_update and executes known commands', async () => {
+    const fakeCtx = {
+      get: (k) =>
+        k === 'commands'
+          ? {
+              list: () => [{ name: 'compact', description: 'Compact context', input: { hint: '[focus]' } }],
+              execute: async (_agent, line) =>
+                line.startsWith('/compact')
+                  ? { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 42%.' } }
+                  : undefined,
+            }
+          : undefined,
+    }
+
+    const update = buildAvailableCommandsUpdate(fakeCtx, {})
+    assert.deepEqual(update, {
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [{ name: 'compact', description: 'Compact context', input: { hint: '[focus]' } }],
+    })
+
+    const res = await tryExecuteSlashCommand(fakeCtx, {}, '/compact', new AbortController().signal)
+    assert.deepEqual(res, { handled: true, ok: true, text: 'Compacted 42%.' })
+    const unknown = await tryExecuteSlashCommand(fakeCtx, {}, '/unknown', new AbortController().signal)
+    assert.equal(unknown, undefined)
+  })
+})
+
+describe('model-control dual compatibility (DSH 0.3.0-rc.1 & 0.2.x)', () => {
+  const fakeLlm = {
+    listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+    listModels: async () => [
+      { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
+    ],
+    resolveCallConfig: async (sel) => ({ ...sel }),
+    resolveModelInfo: async () => ({
+      reasoning: {
+        efforts: [
+          { id: 'low', name: 'Low' },
+          { id: 'high', name: 'High' },
+        ],
+      },
+    }),
+  }
+
+  it('delegates directly to DSH 0.3.0+ native agent.model (current/select + 1-arg installModelSelection)', async () => {
+    let stored = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }
+    const selectCalls = []
+    const agentModel = {
+      current: () => stored,
+      select: (next) => {
+        selectCalls.push(next)
+        stored = next
+      },
+    }
+    const installArgs = []
+    const ctrl = new AcpModelControl(
+      fakeLlm,
+      { agentModel },
+      {
+        installModelSelection: (...args) => installArgs.push(args),
+        brandString: (v) => v,
+      },
+    )
+
+    assert.equal(ctrl.isNativeModelHandle, true)
+    const fakeAgentCtx = { id: 'agent-ctx' }
+    ctrl.install(fakeAgentCtx)
+    assert.deepEqual(installArgs, [[fakeAgentCtx]], 'DSH 0.3.0+ calls installModelSelection(agentCtx) with 1 arg')
+
+    const opts = await ctrl.options()
+    assert.equal(opts[0].id, 'model')
+    assert.equal(opts[1].id, 'reasoning_effort')
+
+    await ctrl.set('model', encodeModelValue('deepseek-official', 'deepseek-v4-pro'))
+    assert.equal(stored.model, 'deepseek-v4-pro')
+    await ctrl.set('reasoning_effort', 'high')
+    assert.equal(stored.reasoningEffort, 'high')
+    assert.equal(selectCalls.length, 2)
+  })
+
+  it('supports DSH 0.2.x legacy selection reference (2-arg installModelSelection)', async () => {
+    const installArgs = []
+    const ctrl = new AcpModelControl(
+      fakeLlm,
+      { initial: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } },
+      {
+        installModelSelection: (...args) => installArgs.push(args),
+        brandString: (v) => v,
+      },
+    )
+
+    assert.equal(ctrl.isNativeModelHandle, false)
+    const fakeAgentCtx = { id: 'agent-ctx' }
+    ctrl.install(fakeAgentCtx)
+    assert.equal(installArgs[0].length, 2, 'DSH 0.2.x calls installModelSelection(agentCtx, selectionRef)')
+
+    await ctrl.set('model', encodeModelValue('deepseek-official', 'deepseek-v4-pro'))
+    assert.equal(ctrl.snapshot().model, 'deepseek-v4-pro')
+  })
+
+  it('bounds supportsAcpImagePrompts so a hanging model catalog never stalls initialize', async () => {
+    const hangingCtx = {
+      get: (k) => {
+        if (k === 'attachments') return { imageLimits: { mediaTypes: ['image/png'] } }
+        if (k === 'llm') return { resolveModelInfo: () => new Promise(() => {}) }
+        return undefined
+      },
+    }
+    const t0 = Date.now()
+    const enabled = await supportsAcpImagePrompts(hangingCtx, 'p', 'm', 60)
+    assert.equal(enabled, false)
+    assert.ok(Date.now() - t0 < 500, 'bounded timeout returned quickly')
+  })
+})

@@ -1,0 +1,23 @@
+# dsh-acp-idea: replaces the automation-only @deepseek-ai/dsh-acp bridge with
+# an interactive JetBrains IntelliJ IDEA-native ACP server over dsh-base.
+# Stdout belongs strictly to ACP NDJSON-RPC frames.
+
+- id: acp
+  disabled: true
+
+- id: session-title-llm
+  disabled: false
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are a coding agent powered by the {{model}} model, running natively inside JetBrains IntelliJ IDEA via Agent Client Protocol (ACP). When JetBrains IDEA MCP tools are mounted, prefer them for IDE-indexed search, inspections, and refactoring while keeping file edits crisp and verifiable.
+
+- insert:
+    - id: acp-idea
+      name: dsh-acp-idea
+      inject:
+        - acpAppStartup
+      config:
+        provider: deepseek-official
+        model: deepseek-v4-flash

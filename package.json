@@ -1,0 +1,49 @@
+{
+  "name": "dsh-acp-idea",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Native JetBrains IntelliJ IDEA Agent Client Protocol (ACP) bridge plugin for DeepSeek Harness (dsh): real-time streaming, native Diff/Locations, embeddedContext, session/load history replay, Plan/Permission Modes, Todo Plan, Slash Commands, and interactive permissions.",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "acp",
+    "agent-client-protocol",
+    "jetbrains",
+    "intellij-idea"
+  ],
+  "bin": {
+    "dsh-acp-idea": "./bin/dsh-acp-idea.mjs",
+    "dsh-acp-idea-setup": "./bin/setup-idea.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "bin",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": "^0.2.1-rc.1 || ^0.3.0-alpha.1"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.js",
+    "test:integration": "node test/acp.integration.mjs",
+    "test:live": "node test/launcher.smoke.mjs",
+    "test:all": "node --test test/unit.test.js && node test/acp.integration.mjs && node test/launcher.smoke.mjs",
+    "setup:idea": "node bin/setup-idea.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
