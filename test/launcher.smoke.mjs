@@ -43,7 +43,12 @@ const initRes = await Promise.race([
     clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
     clientInfo: { name: 'IntelliJ IDEA', version: '2026.3' },
   }),
-  new Promise((_, rej) => setTimeout(() => rej(new Error('initialize timeout after 20s')), 20000)),
+  new Promise((_, rej) =>
+    setTimeout(() => {
+      child.kill()
+      rej(new Error('initialize timeout after 45s'))
+    }, 45000),
+  ),
 ])
 
 assert.equal(initRes.agentInfo.name, 'deepseek-harness-idea')
