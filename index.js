@@ -117,6 +117,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   const { brandString } = deps.brand
   const { errorChain } = deps.llm
   const clientEnv = bridgeMeta.clientEnv ?? {}
+  /** Shared across all connections of this bridge so `session/load` can hand off cleanly. */
+  const bridgeRegistry = bridgeMeta.bridgeRegistry ?? new Map()
 
   const invalidParams = (detail) => RequestError.invalidParams(undefined, detail)
   const internalError = (detail) => RequestError.internalError(undefined, detail)
@@ -248,7 +250,37 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     assertOpen()
     validateWorkspaceParams(params, invalidParams)
     const sessionId = brandString(params.sessionId)
-    if (sessions.has(sessionId) || activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
+
+    // Case A: Already active on THIS connection (IDEA frequently calls session/load when
+    // switching tabs or clicking a live session in the sidebar without closing it first).
+    const existingHere = sessions.get(sessionId)
+    if (existingHere !== undefined) {
+      if (replay) {
+        await existingHere.replayHistory()
+      }
+      const configOptions = await existingHere.configOptions(signal)
+      const modes = existingHere.modesState()
+      queueMicrotask(() => existingHere.pushAvailableCommands())
+      return {
+        ...(modes ? { modes } : {}),
+        configOptions,
+      }
+    }
+
+    // Case B: Active on ANOTHER connection of this bridge (e.g. IDEA connection pool handoff).
+    // Gracefully release the previous connection's handle before resuming here.
+    const existingOther = bridgeRegistry.get(sessionId)
+    if (existingOther !== undefined && existingOther.sessions !== sessions) {
+      try {
+        existingOther.sessions.delete(sessionId)
+        bridgeRegistry.delete(sessionId)
+        await existingOther.record.close('handed off to new ACP connection')
+      } catch {
+        // continue to attempt resume
+      }
+    }
+
+    if (activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
       throw invalidParams(`session is already active: ${sessionId}`)
     }
     activating.add(sessionId)
@@ -291,6 +323,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       }
 
       sessions.set(sessionId, record)
+      bridgeRegistry.set(sessionId, { sessions, record })
       try {
         if (replay) {
           await record.replayHistory()
@@ -305,6 +338,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         }
       } catch (error) {
         sessions.delete(sessionId)
+        if (bridgeRegistry.get(sessionId)?.record === record) bridgeRegistry.delete(sessionId)
         await record.close('session activation failed')
         throw error
       }
@@ -380,12 +414,13 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       }
 
       sessions.set(sessionId, record)
+      bridgeRegistry.set(sessionId, { sessions, record })
       try {
         const configOptions = await record.configOptions(signal)
         const modes = record.modesState()
         assertOpen()
-        await ctx.sessions.flush(record.agent.session)
-        assertOpen()
+        // Do NOT force-flush on session/new: IDEA speculatively prepares blank sessions
+        // before the user sends any message, so defer persistence until a real turn runs.
         queueMicrotask(() => record.pushAvailableCommands())
         return {
           sessionId,
@@ -394,6 +429,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         }
       } catch (error) {
         sessions.delete(sessionId)
+        if (bridgeRegistry.get(sessionId)?.record === record) bridgeRegistry.delete(sessionId)
         await record.close('session/new activation failed')
         throw error
       }
@@ -436,6 +472,9 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
               return undefined
             }
             const meta = await readPersistedSessionMeta(ctx, snapshot)
+            // Hide blank speculative sessions (0 user/assistant messages) from IDEA's history list
+            // so IDEA never displays raw-UUID ghost entries.
+            if (!meta.hasMessages) return undefined
             return {
               sessionId: header.id,
               cwd: header.cwd,
@@ -505,6 +544,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         throw internalError(`session close failed: ${errorChain(error)}`)
       } finally {
         if (sessions.get(sessionId) === record) sessions.delete(sessionId)
+        if (bridgeRegistry.get(sessionId)?.record === record) bridgeRegistry.delete(sessionId)
       }
       return {}
     },
@@ -555,6 +595,9 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       for (const record of records) {
         if (sessions.get(record.agent.session.id) === record) {
           sessions.delete(record.agent.session.id)
+        }
+        if (bridgeRegistry.get(record.agent.session.id)?.record === record) {
+          bridgeRegistry.delete(record.agent.session.id)
         }
       }
       const failures = []
@@ -620,13 +663,14 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // 3. Desktop / Web profile: expose local loopback ACP bridge (127.0.0.1) without touching stdio.
+  const bridgeRegistry = new Map()
   const bridge = startDesktopAcpBridge({
     host: config.host,
     port: config.port,
     endpointPath: config.endpointPath,
     logger: ctx.logger,
     ndJsonStream,
-    onConnection: (stream, meta) => attachAcpConnection(ctx, deps, config, stream, meta),
+    onConnection: (stream, meta) => attachAcpConnection(ctx, deps, config, stream, { ...meta, bridgeRegistry }),
   })
   ctx.effect(() => bridge.close, 'acp-idea.desktop-bridge')
 }

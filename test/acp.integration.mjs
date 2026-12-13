@@ -434,11 +434,31 @@ try {
   )
   console.log('ok 5 - Plan mode + exit_plan_mode review bridge verified')
 
-  // 6. Close session -> session/list (with title & updatedAt) -> session/load (full history replay!)
+  // 6. Test active session/load (IDEA re-opens an active tab without calling session/close)
+  receivedUpdates.length = 0
+  const liveReloadRes = await rpc.request(acpSdk.methods.agent.session.load, {
+    sessionId,
+    cwd: workspaceDir,
+    mcpServers: [],
+  })
+  assert.ok(liveReloadRes.configOptions.length >= 1, 'session/load on already-active session succeeded')
+  assert.ok(
+    receivedUpdates.some((u) => u.update.sessionUpdate === 'user_message_chunk'),
+    'session/load on active session replayed history',
+  )
+
+  // 7. Create a blank speculative session (0 user messages) and close it -> must NOT pollute session/list!
+  const blankRes = await rpc.request(acpSdk.methods.agent.session.new, {
+    cwd: workspaceDir,
+    mcpServers: [],
+  })
+  await rpc.request(acpSdk.methods.agent.session.close, { sessionId: blankRes.sessionId })
+
+  // 8. Close real session -> session/list (with title & updatedAt, blank session filtered out!) -> session/load replay
   await rpc.request(acpSdk.methods.agent.session.close, { sessionId })
 
   const listRes = await rpc.request(acpSdk.methods.agent.session.list, { cwd: workspaceDir })
-  assert.equal(listRes.sessions.length, 1)
+  assert.equal(listRes.sessions.length, 1, 'blank speculative session must not appear in session/list')
   assert.equal(listRes.sessions[0].sessionId, sessionId)
   assert.ok(listRes.sessions[0].title, `session/list returned a title (${listRes.sessions[0].title})`)
   assert.ok(listRes.sessions[0].updatedAt, 'session/list returned ISO updatedAt')
@@ -468,7 +488,7 @@ try {
     receivedUpdates.some((u) => u.update.sessionUpdate === 'plan'),
     'session/load replayed latest plan',
   )
-  console.log('ok 6 - session/close, session/list (title/updatedAt), and session/load history replay verified')
+  console.log('ok 6 - active session/load reuse, blank session suppression, session/list, and cold session/load replay verified')
 
   await rpc.request(acpSdk.methods.agent.session.close, { sessionId })
   console.log('\nALL LIVE DSH-ACP-IDEA INTEGRATION CHECKS PASSED!')
