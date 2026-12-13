@@ -33,6 +33,7 @@ import {
   supportsAcpImagePrompts,
 } from '../lib/content.js'
 import { AcpModelControl, encodeModelValue } from '../lib/model-control.js'
+import { mountAcpMcpServers } from '../lib/mcp.js'
 import { AcpModeControl, AcpModeError, PLAN_MODE_ID } from '../lib/modes.js'
 import {
   SessionPermissionMemory,
@@ -519,5 +520,37 @@ describe('desktop loopback ACP bridge', () => {
       assert.equal(readEndpointFile(endpointPath), undefined, 'endpoint.json cleaned up on close')
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('mcp fail-soft mounting (IDE built-in MCP resilience)', () => {
+  it('defaults failOnStartupError to false and isolates failing MCP servers without aborting session/new', async () => {
+    const mounted = []
+    const warnings = []
+    const fakeAgentCtx = {
+      plugin: async (_mod, cfg) => {
+        mounted.push(cfg)
+        if (cfg.serverName === 'jetbrains_air_ide') {
+          throw new Error('simulated startup error')
+        }
+      },
+    }
+    const fakeMcp = { Config: (c) => c }
+    await mountAcpMcpServers(
+      fakeAgentCtx,
+      [
+        { name: 'jetbrains_air_ide', type: 'http', url: 'http://127.0.0.1:9999/mcp', headers: [] },
+        { name: 'unsupported_sse', type: 'sse', url: 'http://127.0.0.1:9999/sse', headers: [] },
+        { name: 'local_helper', command: 'node', args: ['helper.js'], env: [] },
+      ],
+      '/workspace',
+      fakeMcp,
+      { logger: { warn: (m) => warnings.push(m) } },
+    )
+    assert.equal(mounted.length, 2, 'both http and stdio servers attempted mount; sse skipped gracefully')
+    assert.equal(mounted[0].failOnStartupError, false)
+    assert.equal(mounted[1].failOnStartupError, false)
+    assert.ok(warnings.some((w) => w.includes('jetbrains_air_ide')))
+    assert.ok(warnings.some((w) => w.includes('unsupported_sse')))
   })
 })
