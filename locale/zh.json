@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "IDEA 原生 ACP 桥接",
-    "description": "面向 JetBrains IntelliJ IDEA 的原生 ACP（Agent Client Protocol）插件：在 Desktop 运行时自动开启本机环回桥接，让 IDEA 直接复用 Desktop 的全部模型、插件与会话，并支持流式输出、原生 Diff/跳转、Plan/Mode、斜杠命令与历史回放。"
+    "description": "面向 JetBrains IntelliJ IDEA 的原生 ACP（Agent Client Protocol）插件：在 Desktop 运行时自动开启本机环回桥接，让 IDEA 直接复用 Desktop 的全部模型、预设、插件与会话，并支持流式输出、原生 Diff/跳转、Plan/Mode、斜杠命令与历史回放。",
+    "detail": "docs/DETAIL.zh-CN.md"
   }
 }

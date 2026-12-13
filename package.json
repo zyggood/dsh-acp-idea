@@ -32,20 +32,22 @@
     "lib",
     "bin",
     "locale/*.json",
+    "docs",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22.0.0",
     "dsh": "^0.2.1-rc.1 || ^0.3.0-alpha.1"
   },
   "scripts": {
-    "test": "node --test test/unit.test.js",
+    "test": "node --test test/unit.test.js && node test/resources.test.mjs",
     "test:integration": "node test/acp.integration.mjs",
     "test:live": "node test/launcher.smoke.mjs",
-    "test:all": "node --test test/unit.test.js && node test/acp.integration.mjs && node test/launcher.smoke.mjs",
+    "test:all": "node --test test/unit.test.js && node test/resources.test.mjs && node test/acp.integration.mjs && node test/launcher.smoke.mjs",
     "setup:idea": "node bin/setup-idea.mjs"
   },
   "dsh": {

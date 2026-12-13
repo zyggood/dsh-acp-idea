@@ -19,7 +19,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { findDshBinPath } from '../lib/dsh-runtime.js'
+import { findDesktopDshRuntime, findDshBinPath } from '../lib/dsh-runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const LAUNCHER_PATH = resolve(__dirname, 'dsh-acp-idea.mjs')
@@ -73,9 +73,10 @@ if (opts.help) {
 }
 
 const dshBin = findDshBinPath()
-if (!dshBin) {
-  console.error('Warning: @deepseek-ai/dsh was not auto-detected next to this Node binary.')
-  console.error('Ensure @deepseek-ai/dsh is installed or set DSH_BIN in env inside acp.json.')
+const desktopRuntime = findDesktopDshRuntime()
+if (!dshBin && !desktopRuntime) {
+  console.error('Warning: neither @deepseek-ai/dsh CLI nor DeepSeek Harness Desktop was auto-detected.')
+  console.error('Install DeepSeek Harness Desktop or @deepseek-ai/dsh, or set DSH_BIN in env inside acp.json.')
 }
 
 let existing = {}

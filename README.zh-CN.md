@@ -1,67 +1,71 @@
 # `dsh-acp-idea`
 
+[English](README.md) | 中文
+
 面向 **JetBrains IntelliJ IDEA** 原生 ACP（Agent Client Protocol）体验打造的 **DeepSeek Harness (`dsh`)** 插件。
 
-官方内置的 `@deepseek-ai/dsh-acp` 是纯自动化（automation-only）协议桥，刻意省略了流式输出、原生 Diff、历史回放、模式切换、Plan、斜杠命令与嵌入上下文。`dsh-acp-idea` 在不破坏 DSH 原生能力的前提下，把这些交互能力完整映射到标准 ACP v1，让 IDEA 中的 DSH 拥有原生 IDE 编程智能体体验。
+官方内置的 `@deepseek-ai/dsh-acp` 是纯自动化（automation-only）协议桥，刻意省略了流式输出、原生 Diff、历史回放、模式切换、预设、Plan、斜杠命令与嵌入上下文。`dsh-acp-idea` 在不破坏 DSH 原生能力的前提下，把这些交互能力完整映射到标准 ACP v1，并支持**直接桥接正在运行的 DSH Desktop**，让 IDEA 中的 DSH 拥有原生 IDE 编程智能体体验。
 
-## 核心能力（Phase 1）
+## 核心能力
 
+- **Desktop 活进程环回桥接（推荐，握手 < 50ms）**：
+  - 安装到 **DSH Desktop** 后，插件会自动开启仅限本机 `127.0.0.1` + 256-bit 随机 Token 鉴权的 NDJSON-RPC 桥接（`$DSH_HOME/acp-idea/endpoint.json`），**不改 Desktop 的系统提示词、不占用 stdout**。
+  - IDEA 侧启动器（默认 `--runtime auto`）自动秒连活进程，直接复用你在 Desktop 中配置的**全部 Provider/模型、已安装插件、权限预设与会话**；Desktop 未启动时自动回退到独立 `dsh --profile acp`。
 - **逐 Token 实时流式输出**：监听 DSH `agent/assistant-stream`，实时推送 `agent_thought_chunk`（思考过程）与 `agent_message_chunk`，并与已提交的 `assistant/message` 精确去重。
 - **原生 Diff 审阅与文件行号跳转**：直接复用 DSH 工具的 `presentCall` / `presentResult` 呈现层，输出语义 `kind`（`read` / `edit` / `search` / `execute` / `fetch` 等）、绝对路径 `locations`（点击直达文件与行号）以及结构化 `{ type: "diff", path, oldText, newText }`，触发 IDEA 原生 Diff 视图。
 - **IDEA 选区与 `@文件` 嵌入上下文（`embeddedContext: true`）**：完整支持 `resource`（文本文件/代码选区/图片 blob）、`resource_link` 与内联图片。
-- **完整历史会话管理**：支持 `session/list`（带标题 `title` 与 `updatedAt`）、`session/load`（完整回放历史消息、工具调用/Diff 与 Plan）、`session/resume`、`session/close` 及实时 `session_info_update`（重新启用 DSH 自动会话标题）。
-- **Mode 模式切换**：将 DSH `permissionPresets` + `planMode` 映射为 IDEA 模式下拉菜单（`Code` / `Plan` / `Read-Only` / `Full Access`），并双向同步 `current_mode_update`（包括模型调用 `exit_plan_mode` 退出规划模式时自动切回）。
-- **模型与推理强度切换**：通过 ACP `configOptions` 实时切换 DSH 已配置的 Provider/Model 与 `reasoning_effort`。
-- **Plan 任务清单**：将 DSH `todo_write`（`todo/write` 事件）实时映射为 ACP `plan` 进度清单。
-- **斜杠命令自动补全与直执行**：通过 `available_commands_update` 暴露 DSH `ctx.commands`（如 `/compact`、`/plan`、`/goal`），在 IDEA 输入斜杠命令时直接本地执行并返回结果。
+- **干净的会话生命周期与工作区归组**：
+  - 完整支持 `session/list`（带标题 `title` 与 `updatedAt`，自动过滤 0 消息空白会话）、`session/load`（历史回放 + 支持活跃会话无缝复用/跨连接接管）、`session/resume`、`session/close` 及实时 `session_info_update`。
+  - IDEA 预创建的空白会话不会提前落盘，关闭自动清理，不再污染 Desktop 的「未分组」列表；实际发消息后若项目路径已注册为 Desktop 工作区，会自动归组到对应工作区下。
+- **DSH 预设（Agent Preset）挂载与选择**：新建/恢复会话自动挂载 DSH 预设；在发出第一条消息前支持通过 ACP `configOptions`（`agent_preset`）或 `/preset` 切换预设，首轮开始后按 DSH 规则自动隐藏并锁定。
+- **Mode 模式切换 & 模型控制**：
+  - 将 DSH `permissionPresets` + `planMode` 映射为 IDEA 模式切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`），双向同步 `current_mode_update`；
+  - 通过 `configOptions` 实时切换 Provider/Model 与 `reasoning_effort`。
+- **Plan 任务清单 & 斜杠命令**：将 DSH `todo_write` 实时映射为 ACP `plan`；通过 `available_commands_update` 暴露 DSH 全部斜杠命令（如 `/compact`、`/plan`、`/goal` 以及 Desktop 插件命令与 `/preset`），在 IDEA 中直接本地执行。
 - **增强型权限交互与规划评审**：
-  - `approval/request` 携带完整工具标题/文件路径/Diff 预览，并提供 4 档选项：`Allow once`、`Always allow (session)`、`Reject`、`Always reject (session)`。
-  - `user-questions/request`（含 `exit_plan_mode` 的 `plan-review` 规划审批与单选提问）自动桥接到 IDEA 原生审批弹窗。
-- **JetBrains IDEA 内置 MCP 支持**：完整挂载 ACP `stdio` / Streamable `http` MCP 服务器；配合 `use_idea_mcp: true` 让 DSH 直接调用 IDEA 的 PSI 代码分析、查找引用与重构工具。
-- **Stdout 纯净保护与协议抓包**：启动器逐行过滤 stdout，防止任何第三方插件日志破坏 JSON-RPC 帧；支持 `--trace <file>` 双向记录协议帧便于联调。
+  - `approval/request` 携带工具详情/路径/Diff 预览，提供 4 档选项：`Allow once`、`Always allow (session)`、`Reject`、`Always reject (session)`；
+  - `user-questions/request`（含 `exit_plan_mode` 规划审批与单选提问）自动桥接到 IDEA 原生审批弹窗。
+- **JetBrains IDEA 内置 MCP（`jetbrains_air_ide`）原生兼容**：
+  - 启动器自动采集并透传 IDEA 注入的 `AIR_*` / `IJ_*` / `JB_*` 环境变量与 `PATH`，使 Desktop 托管的 `jetbrains_air_ide` MCP 正常握手；
+  - 采用 fail-soft 挂载策略，单个 MCP 异常绝不阻塞 IDEA 打开会话。
+- **Stdout 纯净保护与协议抓包**：逐行过滤 stdout 防止第三方插件日志破坏 JSON-RPC 帧；支持 `--trace <file>` 双向记录协议帧便于联调。
 
-## 快速接入 IntelliJ IDEA
+## 快速上手
 
-### 方式 1：一键写入 `~/.jetbrains/acp.json`（推荐）
+### 1. 在 DSH Desktop 中安装本插件（推荐）
 
-先预览配置（不修改文件）：
+在 DeepSeek Harness Desktop 插件管理中安装 `github:zyggood/dsh-acp-idea`（或将本地目录 link 到 Desktop profile）。安装后会在 Desktop 中自动启用环回桥接，无需任何额外配置。
+
+### 2. 一键写入 `~/.jetbrains/acp.json` 接入 IntelliJ IDEA
+
+在插件目录（或 `~/.dsh/profiles/desktop/node_modules/dsh-acp-idea`）下运行：
 
 ```bash
+# 先预览生成的配置（不写文件）
 node bin/setup-idea.mjs --dry-run
-```
 
-确认后一键写入（如已有 `acp.json` 会自动备份）：
-
-```bash
+# 确认写入（如已有 acp.json 会自动备份）
 node bin/setup-idea.mjs
 ```
 
-如需自定义默认模型或开启联调抓包日志：
+常用参数：
 
 ```bash
+# 指定运行时模式：auto（默认，优先连活 Desktop，回退 CLI）| bridge | cli | desktop
+node bin/setup-idea.mjs --runtime auto
+
+# 自定义回退 CLI 时的默认模型，或开启协议抓包日志便于调试
 node bin/setup-idea.mjs --provider deepseek-official --model deepseek-v4-pro --trace ./acp-trace.log
 ```
 
-完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，即可在 Agent 列表中选择 **DeepSeek Harness (IDEA)**。
+完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，即可选择 **DeepSeek Harness (IDEA)** 开始使用。
 
-### 方式 2：作为 DSH 插件 / `--patch` 使用
-
-通过 `--patch` 挂载到 `acp` profile：
-
-```bash
-dsh --profile acp --patch ./cordis.patch.yml
-```
-
-或安装到 `acp` profile：
-
-```bash
-dsh plugin --profile acp add ./dsh-acp-idea
-```
+> 提示：如果只想独立命令行使用（不安装到 Desktop），直接执行 `node bin/setup-idea.mjs --runtime cli` 即可，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
 
 ## 测试与验证
 
 ```bash
-# 运行单元测试（内容准入、Diff/Locations 呈现、Mode、Plan、Commands、Permissions、Replay）
+# 运行单元测试 + 插件展示资源规范校验
 npm test
 
 # 运行真实 DSH Cordis 运行时端到端 ACP 协议集成测试
@@ -77,7 +81,7 @@ npm run test:all
 ## 兼容性说明
 
 - 同时兼容 **DSH `0.2.x`**（如 `0.2.1-rc.3`）与 **DSH `0.3.0-rc.1+`**：
-  - 自动探测 `agent.model`（`0.3.0+` 原生模型句柄 + 1 参 `installModelSelection(agentCtx)`）与 `0.2.x` 的 2 参 `installModelSelection(agentCtx, ref)`。
+  - 运行时自动探测 `agent.model`（`0.3.0+` 原生模型句柄 + 1 参 `installModelSelection(agentCtx)`）与 `0.2.x` 的 2 参 `installModelSelection(agentCtx, ref)`。
   - 使用 `brandString` 替代已移除的 `ReasoningEffortId`，并在 `session/new` 中优先用 `ctx.fs.resolve/processPath` 规范化 `cwd`。
   - `initialize` 中的图片能力探测带 3 秒超时保护，避免模型列表网络慢导致 IDEA 启动卡死。
 - 支持 `@agentclientprotocol/sdk` `1.4.0`。
