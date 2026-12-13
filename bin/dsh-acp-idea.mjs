@@ -125,6 +125,31 @@ function isJsonRpcLine(line) {
 }
 
 /**
+ * Collect JetBrains IDE-injected environment variables (`AIR_*`, `JB_*`, `JETBRAINS_*`,
+ * `IDEA_*`, `IJ_*`) plus any IDE-prepended `PATH` entries (such as `air-ide-cli-*`)
+ * so Desktop-hosted `stdio` MCP servers like `jetbrains_air_ide` receive the exact
+ * credentials and binary lookup path that IntelliJ IDEA passed to this launcher.
+ */
+function collectIdeForwardEnv() {
+  const env = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== 'string') continue
+    if (/^(AIR_|JB_|JETBRAINS_|IDEA_|IJ_)/i.test(key)) {
+      env[key] = value
+    }
+  }
+  // Forward PATH so Desktop can resolve IDEA-injected binaries (e.g. `air-ide.exe`).
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path')
+  if (pathKey && typeof process.env[pathKey] === 'string') {
+    env.PATH = process.env[pathKey]
+    if (process.platform === 'win32') {
+      env.Path = process.env[pathKey]
+    }
+  }
+  return env
+}
+
+/**
  * Try connecting to a live DSH Desktop loopback ACP bridge (`$DSH_HOME/acp-idea/endpoint.json`).
  * Resolves with the authenticated socket, or `undefined` when no live bridge is reachable.
  */
@@ -171,7 +196,8 @@ function tryConnectDesktopBridge(endpointPath, timeoutMs = 1500) {
     }
 
     socket.on('connect', () => {
-      socket.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: endpoint.token })}\n`)
+      const clientEnv = collectIdeForwardEnv()
+      socket.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: endpoint.token, clientEnv })}\n`)
     })
     socket.on('data', onData)
     socket.on('error', () => done(undefined))

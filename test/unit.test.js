@@ -23,7 +23,7 @@ import {
   isAfterSessionListCursor,
   turnEndToStopReason,
 } from '../lib/codec.js'
-import { buildAvailableCommandsUpdate, tryExecuteSlashCommand } from '../lib/commands.js'
+import { buildAvailableCommandsUpdate, tryExecutePresetCommand, tryExecuteSlashCommand } from '../lib/commands.js'
 import {
   AcpContentError,
   admitAcpPrompt,
@@ -42,6 +42,7 @@ import {
   canBridgeUserQuestion,
 } from '../lib/permissions.js'
 import { todosToAcpPlan } from '../lib/plan.js'
+import { AcpPresetControl, AcpPresetError, PRESET_CONFIG_ID } from '../lib/presets.js'
 import {
   buildToolCallUpdate,
   buildToolResultUpdate,
@@ -552,5 +553,94 @@ describe('mcp fail-soft mounting (IDE built-in MCP resilience)', () => {
     assert.equal(mounted[1].failOnStartupError, false)
     assert.ok(warnings.some((w) => w.includes('jetbrains_air_ide')))
     assert.ok(warnings.some((w) => w.includes('unsupported_sse')))
+  })
+
+  it('forwards IDEA clientEnv (AIR_CLI_ACCESS, AIR_CLI_SOCKET) into stdio MCP servers', async () => {
+    const mounted = []
+    const fakeAgentCtx = {
+      plugin: async (_mod, cfg) => mounted.push(cfg),
+    }
+    const fakeMcp = { Config: (c) => c }
+    await mountAcpMcpServers(
+      fakeAgentCtx,
+      [
+        {
+          name: 'jetbrains_air_ide',
+          command: 'air-ide',
+          args: ['mcp'],
+          env: [{ name: 'EXPLICIT_VAR', value: '1' }],
+        },
+      ],
+      '/workspace',
+      fakeMcp,
+      {
+        clientEnv: {
+          AIR_CLI_ACCESS: 'secret-token',
+          AIR_CLI_SOCKET: '\\\\.\\pipe\\air-ide',
+          EXPLICIT_VAR: 'overridden',
+        },
+      },
+    )
+    assert.equal(mounted.length, 1)
+    assert.equal(mounted[0].env.AIR_CLI_ACCESS, 'secret-token')
+    assert.equal(mounted[0].env.AIR_CLI_SOCKET, '\\\\.\\pipe\\air-ide')
+    assert.equal(mounted[0].env.EXPLICIT_VAR, '1', 'explicit server.env takes precedence over clientEnv')
+  })
+})
+
+describe('agent preset selection (ACP configOptions & /preset)', () => {
+  it('lists usable presets, switches before first turn, and reports clear error when locked', async () => {
+    let current = 'standard'
+    let locked = false
+    const fakeRegistry = {
+      defaultId: 'standard',
+      presetForSession: () => current,
+      list: async () => [
+        { id: 'standard', name: 'Standard', description: 'Full coding agent' },
+        { id: 'freehand', name: 'FreeHand', description: 'Minimal shell + editable context' },
+        { id: 'broken-one', name: 'Broken', broken: 'missing plugin' },
+      ],
+      select: async (_agent, next) => {
+        if (locked) throw Object.assign(new Error('This session has already started'), { code: 'agent-preset/locked' })
+        current = next
+        return next
+      },
+    }
+    const fakeCtx = { get: (k) => (k === 'agentPresets' ? fakeRegistry : undefined) }
+    const ctrl = new AcpPresetControl(fakeCtx, { session: {}, ctx: {} })
+
+    const opt = await ctrl.configOption()
+    assert.equal(opt.id, PRESET_CONFIG_ID)
+    assert.equal(opt.currentValue, 'standard')
+    assert.deepEqual(
+      opt.options.map((o) => o.value),
+      ['standard', 'freehand'],
+      'broken presets are excluded',
+    )
+
+    // Switch via ACP configOption
+    assert.equal(await ctrl.select('freehand'), 'freehand')
+    assert.equal((await ctrl.configOption()).currentValue, 'freehand')
+
+    // List & switch via /preset slash command
+    const listOut = await tryExecutePresetCommand(ctrl, '/preset')
+    assert.equal(listOut.ok, true)
+    assert.ok(listOut.text.includes('freehand'))
+
+    const switchOut = await tryExecutePresetCommand(ctrl, '/preset standard')
+    assert.equal(switchOut.ok, true)
+    assert.equal(switchOut.changed, true)
+    assert.equal(current, 'standard')
+
+    // Locked after first turn
+    locked = true
+    await assert.rejects(() => ctrl.select('freehand'), AcpPresetError)
+    const lockedCmd = await tryExecutePresetCommand(ctrl, '/preset freehand')
+    assert.equal(lockedCmd.ok, false)
+    assert.match(lockedCmd.text, /locked/i)
+
+    // /preset advertised in available_commands_update
+    const cmds = buildAvailableCommandsUpdate(fakeCtx, {})
+    assert.ok(cmds.availableCommands.some((c) => c.name === 'preset'))
   })
 })

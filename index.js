@@ -36,6 +36,7 @@ import {
   buildQuestionPermissionRequest,
   canBridgeUserQuestion,
 } from './lib/permissions.js'
+import { AcpPresetError } from './lib/presets.js'
 import { readPersistedSessionMeta } from './lib/replay.js'
 import { IdeaAcpSession } from './lib/session.js'
 
@@ -111,10 +112,11 @@ function resolveSessionListPageSize(value) {
  * Each IDEA window gets its own isolated connection & session table while sharing
  * the host DSH services (`agents`, `llm`, `sessions`, `commands`, `planMode`, etc.).
  */
-function attachAcpConnection(ctx, deps, config, stream) {
+function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, methods } = deps.acp
   const { brandString } = deps.brand
   const { errorChain } = deps.llm
+  const clientEnv = bridgeMeta.clientEnv ?? {}
 
   const invalidParams = (detail) => RequestError.invalidParams(undefined, detail)
   const internalError = (detail) => RequestError.internalError(undefined, detail)
@@ -266,6 +268,9 @@ function attachAcpConnection(ctx, deps, config, stream) {
           sessionId,
           cwd: params.cwd,
           mcpServers: params.mcpServers ?? [],
+          agentPreset: config.agentPreset,
+          persistedPreset: persisted.agentPreset,
+          clientEnv,
           agentOptions: agentOptionsFor(route),
           fallbackSelection: initialSelectionFor(route),
           signal,
@@ -357,6 +362,8 @@ function attachAcpConnection(ctx, deps, config, stream) {
           sessionId,
           cwd: params.cwd,
           mcpServers: params.mcpServers ?? [],
+          agentPreset: config.agentPreset,
+          clientEnv,
           agentOptions: agentOptionsFor(route),
           fallbackSelection: initialSelectionFor(route),
           signal,
@@ -481,7 +488,9 @@ function attachAcpConnection(ctx, deps, config, stream) {
           configOptions: await record.setConfig(params.configId, params.value, signal),
         }
       } catch (error) {
-        if (error instanceof AcpModelConfigError) throw invalidParams(error.message)
+        if (error instanceof AcpModelConfigError || error instanceof AcpPresetError) {
+          throw invalidParams(error.message)
+        }
         throw error
       }
     },
@@ -617,7 +626,7 @@ export function apply(ctx, rawConfig = {}) {
     endpointPath: config.endpointPath,
     logger: ctx.logger,
     ndJsonStream,
-    onConnection: (stream) => attachAcpConnection(ctx, deps, config, stream),
+    onConnection: (stream, meta) => attachAcpConnection(ctx, deps, config, stream, meta),
   })
   ctx.effect(() => bridge.close, 'acp-idea.desktop-bridge')
 }
