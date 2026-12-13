@@ -632,8 +632,19 @@ describe('agent preset selection (ACP configOptions & /preset)', () => {
     assert.equal(switchOut.changed, true)
     assert.equal(current, 'standard')
 
-    // Locked after first turn
+    // Locked after first turn (DSH does not support mid-session preset switching)
     locked = true
+    const startedCtx = {
+      get: (k) => {
+        if (k === 'agentPresets') return fakeRegistry
+        if (k === 'sessionProjections') return { viewOf: () => false }
+        return undefined
+      },
+    }
+    const startedCtrl = new AcpPresetControl(startedCtx, { session: {}, ctx: {} })
+    assert.equal(startedCtrl.isSelectable(), false)
+    assert.equal(await startedCtrl.configOption(), undefined, 'preset option hides once session starts')
+
     await assert.rejects(() => ctrl.select('freehand'), AcpPresetError)
     const lockedCmd = await tryExecutePresetCommand(ctrl, '/preset freehand')
     assert.equal(lockedCmd.ok, false)
