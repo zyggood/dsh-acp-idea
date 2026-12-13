@@ -10,8 +10,13 @@
  */
 
 import assert from 'node:assert/strict'
-import { resolve } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { startDesktopAcpBridge, readEndpointFile } from '../lib/desktop-bridge.js'
+import { requireDshModuleSync } from '../lib/dsh-runtime.js'
 import {
   decodeSessionListCursor,
   encodeSessionListCursor,
@@ -431,5 +436,88 @@ describe('model-control dual compatibility (DSH 0.3.0-rc.1 & 0.2.x)', () => {
     const enabled = await supportsAcpImagePrompts(hangingCtx, 'p', 'm', 60)
     assert.equal(enabled, false)
     assert.ok(Date.now() - t0 < 500, 'bounded timeout returned quickly')
+  })
+})
+
+describe('desktop loopback ACP bridge', () => {
+  it('writes endpoint.json, rejects wrong token, and serves ACP JSON-RPC after valid auth', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-acp-bridge-test-'))
+    const endpointPath = join(dir, 'endpoint.json')
+    const acp = requireDshModuleSync('@agentclientprotocol/sdk')
+
+    const bridge = startDesktopAcpBridge({
+      endpointPath,
+      ndJsonStream: acp.ndJsonStream,
+      onConnection: (stream) => {
+        const conn = acp
+          .agent({ name: 'bridge-test' })
+          .onRequest(acp.methods.agent.initialize, async () => ({
+            protocolVersion: acp.PROTOCOL_VERSION,
+            agentInfo: { name: 'bridge-test', version: '0.1.0' },
+            agentCapabilities: { loadSession: true },
+            authMethods: [],
+          }))
+          .connect(stream)
+        return { closed: conn.closed, quiesce: async () => {} }
+      },
+    })
+
+    try {
+      const info = await bridge.ready
+      const saved = readEndpointFile(endpointPath)
+      assert.equal(saved.port, info.port)
+      assert.equal(saved.token, info.token)
+
+      // 1. Unauthorized token must be rejected
+      const badAck = await new Promise((resolveAck) => {
+        const sock = net.createConnection({ host: info.host, port: info.port })
+        let data = ''
+        sock.on('connect', () => {
+          sock.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: 'wrong-token' })}\n`)
+        })
+        sock.on('data', (c) => {
+          data += c.toString('utf8')
+        })
+        sock.on('close', () => resolveAck(data))
+      })
+      assert.ok(badAck.includes('unauthorized'))
+
+      // 2. Valid token succeeds and forwards ACP initialize
+      const initReply = await new Promise((resolveReply, rejectReply) => {
+        const sock = net.createConnection({ host: info.host, port: info.port })
+        let buf = ''
+        let authed = false
+        sock.on('connect', () => {
+          sock.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: info.token })}\n`)
+        })
+        sock.on('data', (chunk) => {
+          buf += chunk.toString('utf8')
+          let nl
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).trim()
+            buf = buf.slice(nl + 1)
+            if (!line) continue
+            const msg = JSON.parse(line)
+            if (!authed && msg.type === 'dsh-acp-idea-ready') {
+              authed = true
+              sock.write(
+                `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })}\n`,
+              )
+            } else if (authed && msg.id === 1) {
+              sock.end()
+              resolveReply(msg.result)
+            }
+          }
+        })
+        sock.on('error', rejectReply)
+      })
+
+      assert.equal(initReply.agentInfo.name, 'bridge-test')
+      assert.equal(initReply.agentCapabilities.loadSession, true)
+    } finally {
+      await bridge.close()
+      assert.equal(readEndpointFile(endpointPath), undefined, 'endpoint.json cleaned up on close')
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

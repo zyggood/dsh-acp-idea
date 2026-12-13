@@ -2,19 +2,14 @@
  * `dsh-acp-idea` — JetBrains IntelliJ IDEA-native Agent Client Protocol (ACP)
  * bridge plugin for DeepSeek Harness (`dsh`).
  *
- * Unlike `@deepseek-ai/dsh-acp` (which is deliberately automation-only), this
- * plugin exposes the complete interactive ACP v1 surface tailored for IntelliJ IDEA:
- * - Real-time streaming (`agent/assistant-stream` -> `agent_thought_chunk` / `agent_message_chunk`)
- * - Rich tool cards (`kind`, `title`, absolute `locations`, and native `{ type: "diff" }` review)
- * - `embeddedContext` (`resource` / `resource_link` / `image` prompt admission)
- * - Full `session/load` history replay + `session/list` (`title`, `updatedAt`) + `session_info_update`
- * - Modes (`session/set_mode` + `current_mode_update`) backed by DSH `planMode` + `permissionPresets`
- * - Model & reasoning effort switching (`configOptions` / `session/set_config_option`)
- * - Todo list -> ACP `plan` updates
- * - DSH slash commands -> `available_commands_update` + direct execution in `session/prompt`
- * - Interactive permissions (`allow_once`, `allow_always`, `reject_once`, `reject_always`)
- *   and `user-questions/request` (including `exit_plan_mode` plan-review!)
- * - Full MCP mounting (stdio + Streamable HTTP, incl. IDEA built-in MCP via `use_idea_mcp: true`)
+ * Dual-mode transport:
+ * 1. **Stdio mode** (`dsh --profile acp`, `config.stream`, or `config.transport === 'stdio'`):
+ *    Binds directly to process stdio (or an injected test stream).
+ * 2. **Desktop / Web loopback bridge mode** (default when installed in DSH Desktop):
+ *    Starts a loopback-only (`127.0.0.1`) token-authenticated NDJSON-RPC server and
+ *    publishes `$DSH_HOME/acp-idea/endpoint.json`, allowing IntelliJ IDEA to connect
+ *    directly into the live Desktop runtime (inheriting all Desktop providers, models,
+ *    plugins, and sessions) with <50ms startup latency and zero impact on Desktop UI.
  *
  * @module dsh-acp-idea
  */
@@ -31,6 +26,7 @@ import {
   validateWorkspaceParams,
 } from './lib/codec.js'
 import { supportsAcpImagePrompts } from './lib/content.js'
+import { startDesktopAcpBridge } from './lib/desktop-bridge.js'
 import { loadDshDepsSync } from './lib/dsh-runtime.js'
 import { AcpMcpConfigError } from './lib/mcp.js'
 import { AcpModelConfigError } from './lib/model-control.js'
@@ -54,17 +50,52 @@ export const name = 'acp-idea'
 /** Core DSH services required by the interactive ACP bridge. */
 export const inject = ['agents', 'llm', 'sessionPersistence', 'sessions']
 
-function agentOptions(config) {
+/**
+ * Resolve the effective default provider/model for newly created sessions.
+ * Prefers explicit plugin config, then Desktop's live `agentDefaultModel` service.
+ * @param {any} ctx
+ * @param {any} config
+ */
+function resolveDefaultRoute(ctx, config) {
+  if (config.provider !== undefined && config.model !== undefined) {
+    return { provider: config.provider, model: config.model }
+  }
+  try {
+    const liveDefault = ctx.get?.('agentDefaultModel')?.currentSelection?.()
+    if (liveDefault?.provider && liveDefault?.model) {
+      return {
+        provider: config.provider ?? liveDefault.provider,
+        model: config.model ?? liveDefault.model,
+        ...(liveDefault.reasoningEffort !== undefined ? { reasoningEffort: liveDefault.reasoningEffort } : {}),
+      }
+    }
+  } catch {
+    // ignore unavailable default-model service
+  }
+  if (config.provider !== undefined || config.model !== undefined) {
+    return {
+      ...(config.provider !== undefined ? { provider: config.provider } : {}),
+      ...(config.model !== undefined ? { model: config.model } : {}),
+    }
+  }
+  return undefined
+}
+
+function agentOptionsFor(route) {
+  if (!route) return {}
   return {
-    ...(config.provider !== undefined ? { provider: config.provider } : {}),
-    ...(config.model !== undefined ? { model: config.model } : {}),
+    ...(route.provider !== undefined ? { provider: route.provider } : {}),
+    ...(route.model !== undefined ? { model: route.model } : {}),
   }
 }
 
-function initialSelection(config) {
-  return config.provider === undefined || config.model === undefined
-    ? undefined
-    : { provider: config.provider, model: config.model }
+function initialSelectionFor(route) {
+  if (!route || route.provider === undefined || route.model === undefined) return undefined
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort !== undefined ? { reasoningEffort: route.reasoningEffort } : {}),
+  }
 }
 
 function resolveSessionListPageSize(value) {
@@ -76,14 +107,12 @@ function resolveSessionListPageSize(value) {
 }
 
 /**
- * Mount the JetBrains IDEA-native ACP server on a Cordis context.
- * @param {any} ctx
- * @param {{ provider?: string, model?: string, sessionListPageSize?: number, stream?: any }} [rawConfig]
+ * Attach one ACP JSON-RPC connection onto a bidirectional NDJSON stream.
+ * Each IDEA window gets its own isolated connection & session table while sharing
+ * the host DSH services (`agents`, `llm`, `sessions`, `commands`, `planMode`, etc.).
  */
-export function apply(ctx, rawConfig = {}) {
-  const config = rawConfig ?? {}
-  const deps = loadDshDepsSync()
-  const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, methods, ndJsonStream } = deps.acp
+function attachAcpConnection(ctx, deps, config, stream) {
+  const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, methods } = deps.acp
   const { brandString } = deps.brand
   const { errorChain } = deps.llm
 
@@ -95,10 +124,10 @@ export function apply(ctx, rawConfig = {}) {
   const sessionListPageSize = resolveSessionListPageSize(config.sessionListPageSize)
   const sessions = new Map()
   const activating = new Set()
+  const listeners = []
 
   let closed = false
   let imagePromptEnabled = false
-  let clientCapabilities = {}
 
   const ownedRecord = (liveAgent) => {
     const record = sessions.get(liveAgent?.session?.id)
@@ -123,45 +152,50 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // ---- DSH event subscriptions ----
+  const on = (event, handler) => {
+    const dispose = ctx.on(event, handler)
+    if (typeof dispose === 'function') listeners.push(dispose)
+  }
 
-  ctx.on('agent/assistant-stream', ({ agent: liveAgent, frame }) => {
+  // ---- Per-connection DSH event subscriptions (auto-unwound on disconnect) ----
+
+  on('agent/assistant-stream', ({ agent: liveAgent, frame }) => {
     ownedRecord(liveAgent)?.onAssistantStream(frame)
   })
 
-  ctx.on('session/event', (session, event) => {
+  on('session/event', (session, event) => {
     const record = sessions.get(session.header.id)
     if (record?.ownsSession(session) === true) {
       record.onSessionEvent(session, event)
     }
   })
 
-  ctx.on('agent/inbox/claimed', ({ agent: liveAgent, message, turn }) => {
+  on('agent/inbox/claimed', ({ agent: liveAgent, message, turn }) => {
     ownedRecord(liveAgent)?.onInboxClaimed(message, turn)
   })
 
-  ctx.on('agent/error', ({ agent: liveAgent, error }) => {
+  on('agent/error', ({ agent: liveAgent, error }) => {
     ownedRecord(liveAgent)?.onAgentError(error)
   })
 
-  ctx.on('agent/status', ({ agent: liveAgent, status }) => {
+  on('agent/status', ({ agent: liveAgent, status }) => {
     ownedRecord(liveAgent)?.onAgentStatus(status)
   })
 
-  ctx.on('llm/adapters-updated', () => {
+  on('llm/adapters-updated', () => {
     for (const record of sessions.values()) record.topologyChanged()
   })
 
-  ctx.on('commands/change', () => {
+  on('commands/change', () => {
     for (const record of sessions.values()) record.pushAvailableCommands()
   })
 
-  ctx.on('permission-presets/catalog-changed', () => {
+  on('permission-presets/catalog-changed', () => {
     for (const record of sessions.values()) record.emitModeChangeIfNeeded()
   })
 
   // Enhanced interactive approval bridge with session-level allow_always / reject_always.
-  ctx.on('approval/request', (request, next) => {
+  on('approval/request', (request, next) => {
     const record = ownedRecord(request.agent)
     if (record === undefined) return next()
 
@@ -181,7 +215,7 @@ export function apply(ctx, rawConfig = {}) {
   })
 
   // Bridge single-select user-questions (including `exit_plan_mode` plan review!) into ACP permissions.
-  ctx.on('user-questions/request', (request, next) => {
+  on('user-questions/request', (request, next) => {
     const record = ownedRecord(request.agent)
     if (record === undefined || !canBridgeUserQuestion(request)) return next()
 
@@ -225,14 +259,15 @@ export function apply(ctx, rawConfig = {}) {
         throw invalidParams(`session cwd does not match: ${params.cwd}`)
       }
 
+      const route = resolveDefaultRoute(ctx, config)
       let record
       try {
         record = await IdeaAcpSession.resume(ctx, deps, {
           sessionId,
           cwd: params.cwd,
           mcpServers: params.mcpServers ?? [],
-          agentOptions: agentOptions(config),
-          fallbackSelection: initialSelection(config),
+          agentOptions: agentOptionsFor(route),
+          fallbackSelection: initialSelectionFor(route),
           signal,
           notify,
         })
@@ -258,7 +293,6 @@ export function apply(ctx, rawConfig = {}) {
         const configOptions = await record.configOptions(signal)
         const modes = record.modesState()
         assertOpen()
-        // Advertise slash commands right after session activation.
         queueMicrotask(() => record.pushAvailableCommands())
         return {
           ...(modes ? { modes } : {}),
@@ -277,9 +311,9 @@ export function apply(ctx, rawConfig = {}) {
   // ---- ACP JSON-RPC handlers ----
 
   const implementation = {
-    async initialize(params) {
-      clientCapabilities = params?.clientCapabilities ?? {}
-      imagePromptEnabled = await supportsAcpImagePrompts(ctx, config.provider, config.model)
+    async initialize(_params) {
+      const route = resolveDefaultRoute(ctx, config)
+      imagePromptEnabled = await supportsAcpImagePrompts(ctx, route?.provider, route?.model)
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: {
@@ -316,14 +350,15 @@ export function apply(ctx, rawConfig = {}) {
       assertOpen()
       validateWorkspaceParams(params, invalidParams)
       const sessionId = brandString(randomUUID())
+      const route = resolveDefaultRoute(ctx, config)
       let record
       try {
         record = await IdeaAcpSession.create(ctx, deps, {
           sessionId,
           cwd: params.cwd,
           mcpServers: params.mcpServers ?? [],
-          agentOptions: agentOptions(config),
-          fallbackSelection: initialSelection(config),
+          agentOptions: agentOptionsFor(route),
+          fallbackSelection: initialSelectionFor(route),
           signal,
           notify,
         })
@@ -344,7 +379,6 @@ export function apply(ctx, rawConfig = {}) {
         assertOpen()
         await ctx.sessions.flush(record.agent.session)
         assertOpen()
-        // Push available slash commands asynchronously right after session/new returns.
         queueMicrotask(() => record.pushAvailableCommands())
         return {
           sessionId,
@@ -477,9 +511,6 @@ export function apply(ctx, rawConfig = {}) {
     },
   }
 
-  // ---- Wire up ACP stdio transport ----
-
-  const stream = config.stream ?? ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))
   const router = createAgentRouter({ name: AGENT_NAME })
     .onRequest(methods.agent.initialize, ({ params }) => implementation.initialize(params))
     .onRequest(methods.agent.authenticate, ({ params }) => implementation.authenticate(params))
@@ -502,6 +533,13 @@ export function apply(ctx, rawConfig = {}) {
   const quiesce = () => {
     if (quiescing !== undefined) return quiescing
     closed = true
+    for (const dispose of listeners.splice(0)) {
+      try {
+        dispose()
+      } catch {
+        // ignore listener cleanup error
+      }
+    }
     const records = [...sessions.values()]
     quiescing = (async () => {
       const disposals = await Promise.allSettled(records.map((r) => r.close('ACP bridge disposed')))
@@ -522,7 +560,7 @@ export function apply(ctx, rawConfig = {}) {
     return quiescing
   }
 
-  connection.closed
+  const closedPromise = connection.closed
     .catch((error) => {
       logger?.warn?.(`acp-idea: connection closed with an error: ${String(error)}`)
     })
@@ -531,5 +569,55 @@ export function apply(ctx, rawConfig = {}) {
       logger?.warn?.(`acp-idea: connection-close teardown failed: ${String(error)}`)
     })
 
-  ctx.effect(() => quiesce, 'acp-idea.connection')
+  return { closed: closedPromise, quiesce }
+}
+
+/**
+ * Mount the JetBrains IDEA-native ACP server on a Cordis context.
+ * @param {any} ctx
+ * @param {{
+ *   provider?: string,
+ *   model?: string,
+ *   sessionListPageSize?: number,
+ *   stream?: any,
+ *   transport?: 'auto' | 'stdio' | 'desktop-bridge',
+ *   host?: string,
+ *   port?: number,
+ *   endpointPath?: string,
+ * }} [rawConfig]
+ */
+export function apply(ctx, rawConfig = {}) {
+  const config = rawConfig ?? {}
+  const deps = loadDshDepsSync()
+  const { ndJsonStream } = deps.acp
+
+  // 1. Explicit test stream
+  if (config.stream) {
+    const handle = attachAcpConnection(ctx, deps, config, config.stream)
+    ctx.effect(() => handle.quiesce, 'acp-idea.stream')
+    return
+  }
+
+  // 2. Stdio transport (explicitly requested or running inside `dsh --profile acp`)
+  const useStdio =
+    config.transport === 'stdio' ||
+    (config.transport !== 'desktop-bridge' && ctx.get?.('acpAppStartup') !== undefined)
+
+  if (useStdio) {
+    const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))
+    const handle = attachAcpConnection(ctx, deps, config, stream)
+    ctx.effect(() => handle.quiesce, 'acp-idea.stdio')
+    return
+  }
+
+  // 3. Desktop / Web profile: expose local loopback ACP bridge (127.0.0.1) without touching stdio.
+  const bridge = startDesktopAcpBridge({
+    host: config.host,
+    port: config.port,
+    endpointPath: config.endpointPath,
+    logger: ctx.logger,
+    ndJsonStream,
+    onConnection: (stream) => attachAcpConnection(ctx, deps, config, stream),
+  })
+  ctx.effect(() => bridge.close, 'acp-idea.desktop-bridge')
 }

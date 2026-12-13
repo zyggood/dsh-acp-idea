@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "IDEA ACP Bridge",
+    "description": "Native JetBrains IntelliJ IDEA Agent Client Protocol (ACP) bridge for DeepSeek Harness: streaming, native Diff/Locations, embeddedContext, session/load replay, Plan/Permission Modes, Todo Plan, and Slash Commands."
+  }
+}

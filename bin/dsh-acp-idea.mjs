@@ -2,11 +2,14 @@
 /**
  * Out-of-the-box JetBrains IntelliJ IDEA ACP stdio launcher for `dsh-acp-idea`.
  *
- * Launches `dsh --profile acp --patch <generated-local-patch>` with:
- * - Automatic discovery of `@deepseek-ai/dsh/lib/bin.js` (no shell PATH needed)
- * - Stdout JSON-RPC purity guard (any stray non-JSON line is diverted to stderr)
- * - Optional bidirectional JSON-RPC trace logging (`--trace <path>` or `DSH_ACP_IDEA_TRACE_LOG`)
- * - Optional `--provider`, `--model`, `--profile`, `--patch` overrides
+ * Runtime modes (`--runtime auto|bridge|cli|desktop`, default `auto`):
+ * - `auto`:   If DSH Desktop is running with `dsh-acp-idea` installed (indicated by
+ *             `$DSH_HOME/acp-idea/endpoint.json`), connects immediately over loopback TCP
+ *             (<50ms startup, sharing all Desktop providers, models, plugins, and sessions!).
+ *             Otherwise falls back to spawning standalone `dsh --profile acp`.
+ * - `bridge`: Connect exclusively to a running DSH Desktop loopback bridge.
+ * - `cli`:    Spawn standalone `@deepseek-ai/dsh --profile acp --patch ...`.
+ * - `desktop`: Spawn bundled DeepSeek Harness Desktop runtime in headless node mode.
  *
  * Usage in `~/.jetbrains/acp.json`:
  *   "command": "<absolute path to node>",
@@ -18,10 +21,12 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { readEndpointFile } from '../lib/desktop-bridge.js'
 import { findDesktopDshRuntime, findDshBinPath, findDshPackageJson } from '../lib/dsh-runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -29,10 +34,11 @@ const PKG_ROOT = resolve(__dirname, '..')
 
 function parseArgs(argv) {
   const opts = {
-    runtime: process.env.DSH_ACP_IDEA_RUNTIME || 'cli',
+    runtime: process.env.DSH_ACP_IDEA_RUNTIME || 'auto',
     profile: process.env.DSH_ACP_IDEA_PROFILE || 'acp',
     provider: process.env.DSH_ACP_IDEA_PROVIDER || 'deepseek-official',
     model: process.env.DSH_ACP_IDEA_MODEL || 'deepseek-v4-flash',
+    endpointPath: process.env.DSH_ACP_IDEA_ENDPOINT || '',
     traceLog: process.env.DSH_ACP_IDEA_TRACE_LOG || '',
     extraPatches: [],
     help: false,
@@ -49,6 +55,8 @@ function parseArgs(argv) {
       opts.provider = argv[++i]
     } else if (arg === '--model' && argv[i + 1]) {
       opts.model = argv[++i]
+    } else if (arg === '--endpoint' && argv[i + 1]) {
+      opts.endpointPath = argv[++i]
     } else if (arg === '--trace' && argv[i + 1]) {
       opts.traceLog = argv[++i]
     } else if (arg === '--patch' && argv[i + 1]) {
@@ -59,8 +67,6 @@ function parseArgs(argv) {
 }
 
 function buildLocalPatchYaml(opts) {
-  // dsh-app-boot's HostResolvedRootInclude expects an absolute filesystem path
-  // (it converts absolute paths to file:// URLs internally).
   const pluginEntryPath = join(PKG_ROOT, 'index.js').replaceAll('\\', '/')
   return [
     '# Auto-generated local overlay by dsh-acp-idea launcher.',
@@ -81,6 +87,7 @@ function buildLocalPatchYaml(opts) {
     '      inject:',
     '        - acpAppStartup',
     '      config:',
+    '        transport: stdio',
     `        provider: ${JSON.stringify(opts.provider)}`,
     `        model: ${JSON.stringify(opts.model)}`,
     '',
@@ -117,6 +124,120 @@ function isJsonRpcLine(line) {
   }
 }
 
+/**
+ * Try connecting to a live DSH Desktop loopback ACP bridge (`$DSH_HOME/acp-idea/endpoint.json`).
+ * Resolves with the authenticated socket, or `undefined` when no live bridge is reachable.
+ */
+function tryConnectDesktopBridge(endpointPath, timeoutMs = 1500) {
+  const endpoint = readEndpointFile(endpointPath || undefined)
+  if (!endpoint) return Promise.resolve(undefined)
+
+  return new Promise((resolveConn) => {
+    let settled = false
+    const done = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveConn(value)
+    }
+
+    const socket = net.createConnection({ host: endpoint.host, port: endpoint.port })
+    socket.setNoDelay(true)
+
+    const timer = setTimeout(() => {
+      socket.destroy()
+      done(undefined)
+    }, timeoutMs)
+
+    let buf = ''
+    const onData = (chunk) => {
+      buf += chunk.toString('utf8')
+      const nl = buf.indexOf('\n')
+      if (nl === -1) return
+      socket.removeListener('data', onData)
+      const firstLine = buf.slice(0, nl).replace(/\r$/, '')
+      const remainder = buf.slice(nl + 1)
+      try {
+        const ack = JSON.parse(firstLine)
+        if (ack?.type === 'dsh-acp-idea-ready') {
+          done({ socket, remainder, endpoint })
+          return
+        }
+      } catch {
+        // fall through
+      }
+      socket.destroy()
+      done(undefined)
+    }
+
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: endpoint.token })}\n`)
+    })
+    socket.on('data', onData)
+    socket.on('error', () => done(undefined))
+    socket.on('close', () => done(undefined))
+  })
+}
+
+/** Forward process stdio <-> authenticated Desktop bridge socket. */
+function runBridgeProxy({ socket, remainder }, trace, traceEnabled) {
+  let outBuf = remainder || ''
+  const flushOut = () => {
+    let nl
+    while ((nl = outBuf.indexOf('\n')) !== -1) {
+      const line = outBuf.slice(0, nl).replace(/\r$/, '')
+      outBuf = outBuf.slice(nl + 1)
+      if (line.length === 0) continue
+      if (isJsonRpcLine(line)) {
+        trace('DESKTOP->IDEA', line)
+        process.stdout.write(`${line}\n`)
+      } else {
+        trace('BRIDGE-NONRPC', line)
+      }
+    }
+  }
+  flushOut()
+
+  socket.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8')
+    flushOut()
+  })
+
+  let inBuf = ''
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', (chunk) => {
+    if (traceEnabled) {
+      inBuf += chunk
+      let nl
+      while ((nl = inBuf.indexOf('\n')) !== -1) {
+        const line = inBuf.slice(0, nl).replace(/\r$/, '')
+        inBuf = inBuf.slice(nl + 1)
+        if (line.length > 0) trace('IDEA->DESKTOP', line)
+      }
+    }
+    if (!socket.destroyed && socket.writable) {
+      socket.write(chunk)
+    }
+  })
+  process.stdin.on('end', () => {
+    if (!socket.destroyed) socket.end()
+  })
+
+  const closeSocket = () => {
+    if (!socket.destroyed) socket.end()
+  }
+  process.on('SIGINT', closeSocket)
+  process.on('SIGTERM', closeSocket)
+
+  socket.on('error', (error) => {
+    process.stderr.write(`dsh-acp-idea: desktop bridge socket error: ${error.message}\n`)
+    process.exit(1)
+  })
+  socket.on('close', () => {
+    process.exit(0)
+  })
+}
+
 const opts = parseArgs(process.argv.slice(2))
 if (opts.help) {
   process.stderr.write(
@@ -124,10 +245,11 @@ if (opts.help) {
       'dsh-acp-idea — JetBrains IntelliJ IDEA ACP launcher for DeepSeek Harness (dsh)',
       '',
       'Options:',
-      '  --runtime <mode>    DSH runtime: cli | desktop (default: cli)',
-      '  --profile <name>    DSH profile to boot (default: acp)',
-      '  --provider <id>     Default LLM provider (default: deepseek-official)',
-      '  --model <id>        Default LLM model (default: deepseek-v4-flash)',
+      '  --runtime <mode>    auto | bridge | cli | desktop (default: auto)',
+      '  --profile <name>    DSH profile for cli/desktop fallback (default: acp)',
+      '  --provider <id>     Default LLM provider for cli/desktop fallback',
+      '  --model <id>        Default LLM model for cli/desktop fallback',
+      '  --endpoint <path>   Custom Desktop bridge endpoint.json path',
       '  --patch <path>      Extra Cordis patch overlay (repeatable)',
       '  --trace <file>      Log bidirectional JSON-RPC frames to a file for debugging',
       '  -h, --help          Show this help',
@@ -137,116 +259,135 @@ if (opts.help) {
   process.exit(0)
 }
 
-const patchPath = writeLocalPatchFile(buildLocalPatchYaml(opts))
 const trace = createTracer(opts.traceLog)
 
-let spawnExe
-let spawnArgs
-let spawnEnv = { ...process.env }
-
-if (opts.runtime === 'desktop') {
-  const desktop = findDesktopDshRuntime()
-  if (!desktop) {
+// 1. Try live DSH Desktop loopback bridge first in `auto` or `bridge` mode.
+if (opts.runtime === 'auto' || opts.runtime === 'bridge') {
+  const connected = await tryConnectDesktopBridge(opts.endpointPath)
+  if (connected) {
+    trace('BRIDGE', `connected to live DSH Desktop PID ${connected.endpoint.pid} on ${connected.endpoint.host}:${connected.endpoint.port}`)
+    runBridgeProxy(connected, trace, Boolean(opts.traceLog))
+    // Process stays alive on socket & stdin listeners.
+  } else if (opts.runtime === 'bridge') {
     process.stderr.write(
-      'dsh-acp-idea: could not locate DeepSeek Harness Desktop runtime. Set DSH_DESKTOP_DIR or use --runtime cli.\n',
+      'dsh-acp-idea: no running DSH Desktop ACP bridge found. Open DeepSeek Harness Desktop (with dsh-acp-idea installed) or use --runtime auto/cli.\n',
     )
     process.exit(1)
-  }
-  spawnExe = desktop.executable
-  spawnArgs = ['--expose-internals', desktop.cliEntry, '--profile', opts.profile, '--patch', patchPath]
-  spawnEnv.ELECTRON_RUN_AS_NODE = '1'
-  spawnEnv.DSH_PACKAGE_JSON = desktop.dshPkgJson
-} else {
-  const dshBin = findDshBinPath()
-  if (!dshBin) {
-    process.stderr.write(
-      'dsh-acp-idea: could not locate @deepseek-ai/dsh/lib/bin.js. Set DSH_BIN, install @deepseek-ai/dsh globally, or pass --runtime desktop.\n',
-    )
-    process.exit(1)
-  }
-  const dshPkgJson = findDshPackageJson()
-  spawnExe = process.execPath
-  spawnArgs = [dshBin, '--profile', opts.profile, '--patch', patchPath]
-  if (dshPkgJson) spawnEnv.DSH_PACKAGE_JSON = dshPkgJson
-}
-
-for (const extra of opts.extraPatches) {
-  spawnArgs.push('--patch', extra)
-}
-
-const child = spawn(spawnExe, spawnArgs, {
-  stdio: ['pipe', 'pipe', 'pipe'],
-  env: spawnEnv,
-})
-
-// Forward client stdin -> child stdin (with optional trace).
-let inBuf = ''
-process.stdin.setEncoding('utf8')
-process.stdin.on('data', (chunk) => {
-  if (opts.traceLog) {
-    inBuf += chunk
-    let nl
-    while ((nl = inBuf.indexOf('\n')) !== -1) {
-      const line = inBuf.slice(0, nl).replace(/\r$/, '')
-      inBuf = inBuf.slice(nl + 1)
-      if (line.length > 0) trace('IDEA->DSH', line)
-    }
-  }
-  child.stdin.write(chunk)
-})
-process.stdin.on('end', () => {
-  child.stdin.end()
-})
-
-// Forward child stdout -> client stdout with JSON-RPC purity guard.
-let outBuf = ''
-child.stdout.setEncoding('utf8')
-child.stdout.on('data', (chunk) => {
-  outBuf += chunk
-  let nl
-  while ((nl = outBuf.indexOf('\n')) !== -1) {
-    const line = outBuf.slice(0, nl).replace(/\r$/, '')
-    outBuf = outBuf.slice(nl + 1)
-    if (line.length === 0) continue
-    if (isJsonRpcLine(line)) {
-      trace('DSH->IDEA', line)
-      process.stdout.write(`${line}\n`)
-    } else {
-      trace('STDOUT-LEAK', line)
-      process.stderr.write(`[dsh-acp-idea stdout-leak] ${line}\n`)
-    }
-  }
-})
-
-// Forward child stderr -> stderr (and trace if enabled).
-child.stderr.setEncoding('utf8')
-child.stderr.on('data', (chunk) => {
-  if (opts.traceLog) {
-    for (const line of chunk.split(/\r?\n/)) {
-      if (line.length > 0) trace('STDERR', line)
-    }
-  }
-  process.stderr.write(chunk)
-})
-
-const forwardSignal = (sig) => {
-  if (!child.killed) child.kill(sig)
-}
-process.on('SIGINT', () => forwardSignal('SIGINT'))
-process.on('SIGTERM', () => forwardSignal('SIGTERM'))
-
-child.on('error', (error) => {
-  process.stderr.write(`dsh-acp-idea: failed to spawn dsh: ${error.message}\n`)
-  process.exit(1)
-})
-
-child.on('exit', (code, signal) => {
-  if (outBuf.trim().length > 0 && isJsonRpcLine(outBuf)) {
-    process.stdout.write(`${outBuf.trim()}\n`)
-  }
-  if (signal !== null) {
-    process.kill(process.pid, signal)
   } else {
-    process.exit(code ?? 0)
+    spawnStandaloneSubprocess()
   }
-})
+} else {
+  spawnStandaloneSubprocess()
+}
+
+function spawnStandaloneSubprocess() {
+  const patchPath = writeLocalPatchFile(buildLocalPatchYaml(opts))
+
+  let spawnExe
+  let spawnArgs
+  const spawnEnv = { ...process.env }
+
+  if (opts.runtime === 'desktop') {
+    const desktop = findDesktopDshRuntime()
+    if (!desktop) {
+      process.stderr.write(
+        'dsh-acp-idea: could not locate DeepSeek Harness Desktop runtime. Set DSH_DESKTOP_DIR or use --runtime cli.\n',
+      )
+      process.exit(1)
+    }
+    spawnExe = desktop.executable
+    spawnArgs = ['--expose-internals', desktop.cliEntry, '--profile', opts.profile, '--patch', patchPath]
+    spawnEnv.ELECTRON_RUN_AS_NODE = '1'
+    spawnEnv.DSH_PACKAGE_JSON = desktop.dshPkgJson
+  } else {
+    const dshBin = findDshBinPath()
+    if (!dshBin) {
+      process.stderr.write(
+        'dsh-acp-idea: could not locate @deepseek-ai/dsh/lib/bin.js. Set DSH_BIN, install @deepseek-ai/dsh globally, or run DeepSeek Harness Desktop with dsh-acp-idea.\n',
+      )
+      process.exit(1)
+    }
+    const dshPkgJson = findDshPackageJson()
+    spawnExe = process.execPath
+    spawnArgs = [dshBin, '--profile', opts.profile, '--patch', patchPath]
+    if (dshPkgJson) spawnEnv.DSH_PACKAGE_JSON = dshPkgJson
+  }
+
+  for (const extra of opts.extraPatches) {
+    spawnArgs.push('--patch', extra)
+  }
+
+  const child = spawn(spawnExe, spawnArgs, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: spawnEnv,
+  })
+
+  let inBuf = ''
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', (chunk) => {
+    if (opts.traceLog) {
+      inBuf += chunk
+      let nl
+      while ((nl = inBuf.indexOf('\n')) !== -1) {
+        const line = inBuf.slice(0, nl).replace(/\r$/, '')
+        inBuf = inBuf.slice(nl + 1)
+        if (line.length > 0) trace('IDEA->DSH', line)
+      }
+    }
+    child.stdin.write(chunk)
+  })
+  process.stdin.on('end', () => {
+    child.stdin.end()
+  })
+
+  let outBuf = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    outBuf += chunk
+    let nl
+    while ((nl = outBuf.indexOf('\n')) !== -1) {
+      const line = outBuf.slice(0, nl).replace(/\r$/, '')
+      outBuf = outBuf.slice(nl + 1)
+      if (line.length === 0) continue
+      if (isJsonRpcLine(line)) {
+        trace('DSH->IDEA', line)
+        process.stdout.write(`${line}\n`)
+      } else {
+        trace('STDOUT-LEAK', line)
+        process.stderr.write(`[dsh-acp-idea stdout-leak] ${line}\n`)
+      }
+    }
+  })
+
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk) => {
+    if (opts.traceLog) {
+      for (const line of chunk.split(/\r?\n/)) {
+        if (line.length > 0) trace('STDERR', line)
+      }
+    }
+    process.stderr.write(chunk)
+  })
+
+  const forwardSignal = (sig) => {
+    if (!child.killed) child.kill(sig)
+  }
+  process.on('SIGINT', () => forwardSignal('SIGINT'))
+  process.on('SIGTERM', () => forwardSignal('SIGTERM'))
+
+  child.on('error', (error) => {
+    process.stderr.write(`dsh-acp-idea: failed to spawn dsh: ${error.message}\n`)
+    process.exit(1)
+  })
+
+  child.on('exit', (code, signal) => {
+    if (outBuf.trim().length > 0 && isJsonRpcLine(outBuf)) {
+      process.stdout.write(`${outBuf.trim()}\n`)
+    }
+    if (signal !== null) {
+      process.kill(process.pid, signal)
+    } else {
+      process.exit(code ?? 0)
+    }
+  })
+}

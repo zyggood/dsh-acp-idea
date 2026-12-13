@@ -25,7 +25,7 @@ const PKG_ROOT = resolve(__dirname, '..')
 const LAUNCHER = resolve(PKG_ROOT, 'bin', 'dsh-acp-idea.mjs')
 
 const acp = requireDshModuleSync('@agentclientprotocol/sdk')
-const child = spawn(process.execPath, [LAUNCHER], { stdio: ['pipe', 'pipe', 'pipe'] })
+const child = spawn(process.execPath, [LAUNCHER, '--runtime', 'cli'], { stdio: ['pipe', 'pipe', 'pipe'] })
 child.stderr.on('data', (chunk) => {
   process.stderr.write(`[dsh-acp-idea stderr] ${chunk}`)
 })

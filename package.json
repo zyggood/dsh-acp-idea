@@ -19,12 +19,14 @@
   },
   "exports": {
     ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "lib",
     "bin",
+    "locale/*.json",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",

@@ -27,7 +27,7 @@ const LAUNCHER_PATH = resolve(__dirname, 'dsh-acp-idea.mjs')
 function parseArgs(argv) {
   const opts = {
     name: 'DeepSeek Harness (IDEA)',
-    runtime: 'cli',
+    runtime: 'auto',
     provider: 'deepseek-official',
     model: 'deepseek-v4-flash',
     useIdeaMcp: true,
@@ -59,7 +59,7 @@ if (opts.help) {
       '',
       'Options:',
       '  --name <label>      Agent display name in IDEA (default: "DeepSeek Harness (IDEA)")',
-      '  --runtime <mode>    DSH runtime: cli | desktop (default: cli)',
+      '  --runtime <mode>    DSH runtime: auto | bridge | cli | desktop (default: auto)',
       '  --provider <id>     Default DSH provider (default: deepseek-official)',
       '  --model <id>        Default DSH model (default: deepseek-v4-flash)',
       '  --no-idea-mcp       Disable IDEA built-in MCP server exposure (use_idea_mcp: false)',
