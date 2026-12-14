@@ -19,7 +19,13 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { findDesktopDshRuntime, findDshBinPath } from '../lib/dsh-runtime.js'
+import {
+  findDesktopDshRuntime,
+  findDshBinPath,
+  MIN_NODE_MAJOR,
+  readDesktopDefaultModel,
+  resolveNodeBinary,
+} from '../lib/dsh-runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const LAUNCHER_PATH = resolve(__dirname, 'dsh-acp-idea.mjs')
@@ -28,8 +34,9 @@ function parseArgs(argv) {
   const opts = {
     name: 'DeepSeek Harness (IDEA)',
     runtime: 'auto',
-    provider: 'deepseek-official',
-    model: 'deepseek-v4-flash',
+    provider: '',
+    model: '',
+    node: '',
     useIdeaMcp: true,
     trace: '',
     dryRun: false,
@@ -45,6 +52,7 @@ function parseArgs(argv) {
     else if (arg === '--name' && argv[i + 1]) opts.name = argv[++i]
     else if (arg === '--provider' && argv[i + 1]) opts.provider = argv[++i]
     else if (arg === '--model' && argv[i + 1]) opts.model = argv[++i]
+    else if (arg === '--node' && argv[i + 1]) opts.node = argv[++i]
     else if (arg === '--trace' && argv[i + 1]) opts.trace = resolve(argv[++i])
     else if (arg === '--config' && argv[i + 1]) opts.configPath = resolve(argv[++i])
   }
@@ -60,8 +68,9 @@ if (opts.help) {
       'Options:',
       '  --name <label>      Agent display name in IDEA (default: "DeepSeek Harness (IDEA)")',
       '  --runtime <mode>    DSH runtime: auto | bridge | cli | desktop (default: auto)',
-      '  --provider <id>     Default DSH provider (default: deepseek-official)',
-      '  --model <id>        Default DSH model (default: deepseek-v4-flash)',
+      '  --node <path>       Explicit Node.js >= 22 executable path (auto-detected by default)',
+      '  --provider <id>     Default DSH provider (inherits Desktop config or deepseek-official)',
+      '  --model <id>        Default DSH model (inherits Desktop config or deepseek-v4-flash)',
       '  --no-idea-mcp       Disable IDEA built-in MCP server exposure (use_idea_mcp: false)',
       '  --trace <file>      Enable JSON-RPC trace logging to a file for debugging',
       '  --config <path>     Custom acp.json path (default: ~/.jetbrains/acp.json)',
@@ -71,6 +80,26 @@ if (opts.help) {
   )
   process.exit(0)
 }
+
+let resolvedNode
+try {
+  resolvedNode = resolveNodeBinary({
+    explicitNode: opts.node || undefined,
+    minMajor: MIN_NODE_MAJOR,
+  })
+} catch (error) {
+  console.error(`Error: ${error.message}`)
+  process.exit(1)
+}
+if (resolvedNode.source === 'discovered') {
+  console.error(
+    `Notice: current Node.js is ${process.version} (< ${MIN_NODE_MAJOR}); auto-selected Node v${resolvedNode.major} at ${resolvedNode.path}.`,
+  )
+}
+
+const desktopDefault = readDesktopDefaultModel()
+const provider = opts.provider || desktopDefault?.provider || 'deepseek-official'
+const model = opts.model || desktopDefault?.model || 'deepseek-v4-flash'
 
 const dshBin = findDshBinPath()
 const desktopRuntime = findDesktopDshRuntime()
@@ -92,13 +121,13 @@ if (existsSync(opts.configPath)) {
   }
 }
 
-const args = [LAUNCHER_PATH, '--runtime', opts.runtime, '--provider', opts.provider, '--model', opts.model]
+const args = [LAUNCHER_PATH, '--runtime', opts.runtime, '--provider', provider, '--model', model]
 if (opts.trace) {
   args.push('--trace', opts.trace)
 }
 
 const entry = {
-  command: process.execPath,
+  command: resolvedNode.path,
   args,
   env: {
     ...(dshBin ? { DSH_BIN: dshBin } : {}),
@@ -139,8 +168,9 @@ if (existsSync(opts.configPath)) {
 writeFileSync(opts.configPath, rendered, 'utf8')
 console.log(`Updated JetBrains ACP config: ${opts.configPath}`)
 console.log(`Registered agent: "${opts.name}"`)
-console.log(`  node:     ${process.execPath}`)
+console.log(`  node:     ${resolvedNode.path} (v${resolvedNode.major})`)
 console.log(`  launcher: ${LAUNCHER_PATH}`)
+console.log(`  model:    ${provider} / ${model}`)
 console.log(`  dsh bin:  ${dshBin ?? '(auto-discover at runtime)'}`)
 console.log(`  idea mcp: ${opts.useIdeaMcp}`)
 console.log('\nNext step: restart or reopen AI Chat in IntelliJ IDEA and select "' + opts.name + '".')
