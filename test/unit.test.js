@@ -10,13 +10,19 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { startDesktopAcpBridge, readEndpointFile } from '../lib/desktop-bridge.js'
-import { requireDshModuleSync } from '../lib/dsh-runtime.js'
+import {
+  MIN_NODE_MAJOR,
+  parseNodeMajor,
+  readDesktopDefaultModel,
+  requireDshModuleSync,
+  resolveNodeBinary,
+} from '../lib/dsh-runtime.js'
 import {
   decodeSessionListCursor,
   encodeSessionListCursor,
@@ -33,7 +39,7 @@ import {
   supportsAcpImagePrompts,
 } from '../lib/content.js'
 import { AcpModelControl, encodeModelValue } from '../lib/model-control.js'
-import { mountAcpMcpServers } from '../lib/mcp.js'
+import { IDEA_MCP_PROMPT_HINT, mountAcpMcpServers } from '../lib/mcp.js'
 import { AcpModeControl, AcpModeError, PLAN_MODE_ID } from '../lib/modes.js'
 import {
   SessionPermissionMemory,
@@ -42,6 +48,7 @@ import {
   canBridgeUserQuestion,
 } from '../lib/permissions.js'
 import { todosToAcpPlan } from '../lib/plan.js'
+import { buildReplayUpdates } from '../lib/replay.js'
 import { AcpPresetControl, AcpPresetError, PRESET_CONFIG_ID } from '../lib/presets.js'
 import {
   buildToolCallUpdate,
@@ -653,5 +660,187 @@ describe('agent preset selection (ACP configOptions & /preset)', () => {
     // /preset advertised in available_commands_update
     const cmds = buildAvailableCommandsUpdate(fakeCtx, {})
     assert.ok(cmds.availableCommands.some((c) => c.name === 'preset'))
+  })
+})
+
+describe('DSH 0.3.0-rc.1 meta.diffs fallback & ptc-dispatch bridging', () => {
+  it('emits native ACP diff content from event.data.meta.diffs even when presentResult is absent', async () => {
+    const { buildToolCallUpdate, buildToolResultUpdate } = await import('../lib/presentation.js')
+    const fakeCtx = { get: () => undefined }
+    const cwd = resolve('/workspace/project')
+    const { record } = await buildToolCallUpdate(fakeCtx, {}, cwd, {
+      data: {
+        callId: 'call_edit_1',
+        name: 'edit',
+        arguments: JSON.stringify({ file_path: 'src/App.java', old_string: 'old', new_string: 'new' }),
+      },
+    })
+    const resultUpdate = await buildToolResultUpdate(fakeCtx, {}, cwd, record, {
+      data: {
+        message: {
+          toolCallId: 'call_edit_1',
+          isError: false,
+          content: [{ type: 'text', text: 'Updated successfully' }],
+        },
+        meta: {
+          path: 'src/App.java',
+          diffs: [{ path: 'src/App.java', oldText: 'old\n', newText: 'new\n' }],
+        },
+      },
+    })
+    assert.equal(resultUpdate.status, 'completed')
+    assert.equal(resultUpdate.content[0].type, 'diff')
+    assert.equal(resultUpdate.content[0].path, resolve(cwd, 'src/App.java'))
+    assert.equal(resultUpdate.content[0].oldText, 'old\n')
+    assert.equal(resultUpdate.content[0].newText, 'new\n')
+    assert.deepEqual(resultUpdate.locations, [{ path: resolve(cwd, 'src/App.java') }])
+  })
+
+  it('aggregates tool/ptc-dispatch locations & diffs onto parent run_code in live and replay flows', async () => {
+    const cwd = resolve('/workspace/project')
+    const events = [
+      {
+        type: 'tool/call',
+        time: 1000,
+        data: { callId: 'call_ptc_1', name: 'run_code', arguments: JSON.stringify({ code: '...', description: 'patch' }) },
+      },
+      {
+        type: 'tool/ptc-dispatch',
+        time: 1001,
+        data: {
+          rootCallId: 'call_ptc_1',
+          parentCallId: 'call_ptc_1',
+          subCallId: 'call_ptc_1:ptc:1',
+          name: 'read',
+          arguments: { file_path: 'src/Main.java', offset: 12 },
+          isError: false,
+        },
+      },
+      {
+        type: 'tool/ptc-dispatch',
+        time: 1002,
+        data: {
+          rootCallId: 'call_ptc_1',
+          parentCallId: 'call_ptc_1',
+          subCallId: 'call_ptc_1:ptc:2',
+          name: 'apply_patch',
+          arguments: { path: 'src/Main.java' },
+          isError: false,
+          meta: {
+            diffs: [{ path: 'src/Main.java', oldText: 'a', newText: 'b' }],
+          },
+        },
+      },
+      {
+        type: 'tool/result',
+        time: 1003,
+        data: {
+          message: {
+            toolCallId: 'call_ptc_1',
+            isError: false,
+            content: [{ type: 'text', text: 'done' }],
+          },
+        },
+      },
+    ]
+    const fakeCtx = { get: () => undefined }
+    const fakeAgent = {
+      session: {
+        seq: events.length,
+        snapshotEvents: () => events,
+      },
+    }
+    const updates = await buildReplayUpdates(fakeCtx, fakeAgent, cwd)
+    const resultUpdate = updates.find((u) => u.sessionUpdate === 'tool_call_update')
+    assert.ok(resultUpdate)
+    assert.ok(resultUpdate.content.some((c) => c.type === 'diff' && c.path === resolve(cwd, 'src/Main.java')))
+    assert.ok(resultUpdate.locations.some((l) => l.path === resolve(cwd, 'src/Main.java') && l.line === 12))
+  })
+})
+
+describe('IDEA MCP prompt hint & setup-idea Node >= 22 validation', () => {
+  it('registers an agent-scoped prompt hint when jetbrains_air_ide MCP mounts', async () => {
+    const sections = []
+    const fakeAgentCtx = {
+      plugin: async () => {},
+      systemPrompt: { section: (s) => sections.push(s) },
+    }
+    const fakeMcp = { Config: (c) => c }
+    const mounted = await mountAcpMcpServers(
+      fakeAgentCtx,
+      [{ name: 'jetbrains_air_ide', command: 'air-ide', args: ['mcp'], env: [] }],
+      '/workspace',
+      fakeMcp,
+    )
+    assert.deepEqual(mounted, ['jetbrains_air_ide'])
+    assert.equal(sections.length, 1)
+    assert.equal(sections[0].name, 'acp-idea-mcp-hint')
+    assert.equal(sections[0].text, IDEA_MCP_PROMPT_HINT)
+  })
+
+  it('validates Node >= 22 and falls back to discovered Node >= 22 when active Node is legacy v14', () => {
+    assert.equal(parseNodeMajor('v22.14.0'), 22)
+    assert.equal(parseNodeMajor('14.21.3'), 14)
+
+    // Current Node >= 22 is accepted directly
+    const okCurrent = resolveNodeBinary({
+      currentExecPath: '/node26/node',
+      currentVersion: '26.12.0',
+      minMajor: MIN_NODE_MAJOR,
+    })
+    assert.equal(okCurrent.source, 'current')
+    assert.equal(okCurrent.major, 26)
+
+    // Legacy active Node v14 discovers highest candidate >= 22 instead of writing broken config
+    const discovered = resolveNodeBinary({
+      currentExecPath: '/nvm/v14.21.3/node',
+      currentVersion: '14.21.3',
+      candidates: ['/nvm/v18.20.0/node', '/nvm/v22.12.0/node', '/nvm/v26.12.0/node'],
+      probe: (p) => (p.includes('26') ? 26 : p.includes('22') ? 22 : 18),
+    })
+    assert.equal(discovered.source, 'discovered')
+    assert.equal(discovered.path, '/nvm/v26.12.0/node')
+    assert.equal(discovered.major, 26)
+
+    // No Node >= 22 available must throw
+    assert.throws(
+      () =>
+        resolveNodeBinary({
+          currentExecPath: '/nvm/v14.21.3/node',
+          currentVersion: '14.21.3',
+          candidates: ['/nvm/v18.20.0/node'],
+          probe: () => 18,
+        }),
+      /requires|Node >= 22/,
+    )
+
+    // Explicit legacy --node must throw
+    assert.throws(
+      () =>
+        resolveNodeBinary({
+          explicitNode: '/nvm/v14.21.3/node',
+          probe: () => 14,
+        }),
+      /requires Node >= 22/,
+    )
+  })
+
+  it('reads agent-default-model from Desktop cordis.patch.yml when present', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-home-'))
+    try {
+      const desktopDir = join(dir, 'profiles', 'desktop')
+      mkdirSync(desktopDir, { recursive: true })
+      writeFileSync(
+        join(desktopDir, 'cordis.patch.yml'),
+        '- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    provider: llmsec\n    model: Deepseek-v4.1-1017\n- id: other\n  config:\n    provider: ignored\n',
+        'utf8',
+      )
+      assert.deepEqual(readDesktopDefaultModel(dir), {
+        provider: 'llmsec',
+        model: 'Deepseek-v4.1-1017',
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
