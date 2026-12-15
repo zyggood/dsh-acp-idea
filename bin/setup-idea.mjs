@@ -130,10 +130,20 @@ const entry = {
   command: resolvedNode.path,
   args,
   env: {
-    ...(dshBin ? { DSH_BIN: dshBin } : {}),
+    ...(!desktopRuntime && dshBin ? { DSH_BIN: dshBin } : {}),
   },
   use_idea_mcp: opts.useIdeaMcp,
 }
+
+// Detect other DSH-backed ACP servers sharing ~/.dsh/sessions (which cause duplicate rows
+// and `already owned by an active write handle` errors when coexisting in IDEA's acp.json).
+const conflictingDshServers = Object.entries(existing.agent_servers ?? {})
+  .filter(([name, cfg]) => {
+    if (name === opts.name || !cfg || typeof cfg !== 'object') return false
+    const joined = `${cfg.command ?? ''} ${Array.isArray(cfg.args) ? cfg.args.join(' ') : ''}`
+    return /deepseek-harness-acp|@deepseek-ai[\\/]+dsh|dsh-acp-idea/i.test(joined)
+  })
+  .map(([name]) => name)
 
 const next = {
   ...existing,
@@ -171,6 +181,14 @@ console.log(`Registered agent: "${opts.name}"`)
 console.log(`  node:     ${resolvedNode.path} (v${resolvedNode.major})`)
 console.log(`  launcher: ${LAUNCHER_PATH}`)
 console.log(`  model:    ${provider} / ${model}`)
-console.log(`  dsh bin:  ${dshBin ?? '(auto-discover at runtime)'}`)
+console.log(`  dsh bin:  ${desktopRuntime ? '(Desktop bundled runtime)' : (dshBin ?? '(auto-discover at runtime)')}`)
 console.log(`  idea mcp: ${opts.useIdeaMcp}`)
+if (conflictingDshServers.length > 0) {
+  console.warn(
+    `\nWarning: detected other DSH ACP server(s) in ${opts.configPath}: ${conflictingDshServers.map((s) => `"${s}"`).join(', ')}`,
+  )
+  console.warn(
+    'Running multiple DSH ACP servers against the same ~/.dsh/sessions directory causes duplicate session entries and "already owned by an active write handle" errors in IDEA. Consider removing the unused entries.',
+  )
+}
 console.log('\nNext step: restart or reopen AI Chat in IntelliJ IDEA and select "' + opts.name + '".')

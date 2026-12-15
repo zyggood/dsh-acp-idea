@@ -22,7 +22,9 @@ import {
   readDesktopDefaultModel,
   requireDshModuleSync,
   resolveNodeBinary,
+  selectStandaloneRuntime,
 } from '../lib/dsh-runtime.js'
+import { IdeaAcpSession } from '../lib/session.js'
 import {
   decodeSessionListCursor,
   encodeSessionListCursor,
@@ -842,5 +844,101 @@ describe('IDEA MCP prompt hint & setup-idea Node >= 22 validation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('parallel background MCP mount & standalone runtime fallback priority', () => {
+  it('mounts multiple MCP servers in parallel and skips mounting when disposed', async () => {
+    let active = 0
+    let maxConcurrent = 0
+    const fakeAgentCtx = {
+      plugin: async () => {
+        active += 1
+        if (active > maxConcurrent) maxConcurrent = active
+        await new Promise((r) => setTimeout(r, 40))
+        active -= 1
+      },
+    }
+    const fakeMcp = { Config: (c) => c }
+    const mounted = await mountAcpMcpServers(
+      fakeAgentCtx,
+      [
+        { name: 'srv_a', command: 'node', args: ['a.js'], env: [] },
+        { name: 'srv_b', command: 'node', args: ['b.js'], env: [] },
+        { name: 'srv_c', command: 'node', args: ['c.js'], env: [] },
+      ],
+      '/workspace',
+      fakeMcp,
+    )
+    assert.deepEqual(mounted, ['srv_a', 'srv_b', 'srv_c'])
+    assert.ok(maxConcurrent >= 2, `expected parallel MCP mounting, saw maxConcurrent=${maxConcurrent}`)
+
+    const skipped = await mountAcpMcpServers(
+      fakeAgentCtx,
+      [{ name: 'srv_d', command: 'node', args: ['d.js'], env: [] }],
+      '/workspace',
+      fakeMcp,
+      { isDisposed: () => true },
+    )
+    assert.deepEqual(skipped, [])
+  })
+
+  it('aborts waitForMcpReady promptly when prompt signal cancels', async () => {
+    const fakeCtx = { get: () => undefined, logger: { warn: () => {} } }
+    const fakeDeps = { mcpClient: { Config: (c) => c } }
+    const fakeHandle = { agent: { session: { id: 's1' } }, dispose: async () => {} }
+    const session = new IdeaAcpSession(fakeCtx, fakeDeps, '/workspace', fakeHandle, {}, async () => {})
+    session.startMcpMount(
+      { plugin: () => new Promise(() => {}) },
+      [{ name: 'slow_mcp', command: 'node', args: ['slow.js'], env: [] }],
+      {},
+    )
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(new Error('cancelled')), 30)
+    await assert.rejects(() => session.waitForMcpReady(ac.signal), /cancelled/)
+  })
+
+  it('prefers Desktop bundled runtime over global CLI in auto fallback mode', () => {
+    const desktop = { executable: '/desktop/dsh.exe', cliEntry: '/desktop/cli.js', dshPkgJson: '/desktop/package.json' }
+    const cli = '/nvm/dsh/lib/bin.js'
+    const cliPkg = '/nvm/dsh/package.json'
+
+    const autoRes = selectStandaloneRuntime({
+      runtime: 'auto',
+      env: {},
+      findDesktop: () => desktop,
+      findCli: () => cli,
+      findCliPkgJson: () => cliPkg,
+    })
+    assert.equal(autoRes.kind, 'desktop')
+    assert.equal(autoRes.desktop, desktop)
+
+    const preferCli = selectStandaloneRuntime({
+      runtime: 'auto',
+      env: { DSH_ACP_IDEA_PREFER_CLI: '1' },
+      findDesktop: () => desktop,
+      findCli: () => cli,
+      findCliPkgJson: () => cliPkg,
+    })
+    assert.equal(preferCli.kind, 'cli')
+    assert.equal(preferCli.dshBin, cli)
+
+    const explicitCli = selectStandaloneRuntime({
+      runtime: 'cli',
+      env: {},
+      findDesktop: () => desktop,
+      findCli: () => cli,
+      findCliPkgJson: () => cliPkg,
+    })
+    assert.equal(explicitCli.kind, 'cli')
+
+    const noDesktopFallback = selectStandaloneRuntime({
+      runtime: 'auto',
+      env: {},
+      findDesktop: () => undefined,
+      findCli: () => cli,
+      findCliPkgJson: () => cliPkg,
+    })
+    assert.equal(noDesktopFallback.kind, 'cli')
   })
 })

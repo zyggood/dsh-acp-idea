@@ -43,7 +43,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.0'
+const AGENT_VERSION = '0.1.1'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
