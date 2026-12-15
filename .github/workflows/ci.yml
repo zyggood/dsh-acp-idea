@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install test peer SDK (@agentclientprotocol/sdk)
+        run: npm install --no-save --no-package-lock @agentclientprotocol/sdk@^1.4.0
+
+      - name: Run unit and resource tests
+        run: npm test
+
+      - name: Verify npm tarball contents
+        run: |
+          rm -rf node_modules
+          npm pack --dry-run
