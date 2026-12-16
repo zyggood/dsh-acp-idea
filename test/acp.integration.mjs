@@ -31,14 +31,28 @@ import { requireDshModuleSync } from '../lib/dsh-runtime.js'
 
 const { Context } = requireDshModuleSync('@deepseek-ai/cordis')
 const { SessionProjectionRegistry } = requireDshModuleSync('@deepseek-ai/dsh-session-projection')
-const { SessionStore } = requireDshModuleSync('@deepseek-ai/dsh-session')
+let PersistedSessionDataService
+try {
+  PersistedSessionDataService = requireDshModuleSync('@deepseek-ai/dsh-session-data-persisted').PersistedSessionDataService
+} catch {
+  // DSH 0.2.x does not require separate sessionData service
+}
+const SessionStore =
+  requireDshModuleSync('@deepseek-ai/dsh-session').SessionStore ??
+  requireDshModuleSync('@deepseek-ai/dsh-session-store').SessionStore
 const persistenceJsonl = requireDshModuleSync('@deepseek-ai/dsh-session-persistence-jsonl')
 const { TokenMeter } = requireDshModuleSync('@deepseek-ai/dsh-token-meter')
 const { SystemPrompt } = requireDshModuleSync('@deepseek-ai/dsh-system-prompt')
 const { ToolRuntime } = requireDshModuleSync('@deepseek-ai/dsh-tools')
+let toolRegistryNative
+try {
+  toolRegistryNative = requireDshModuleSync('@deepseek-ai/dsh-tool-registry-native')
+} catch {
+  // DSH 0.2.x bundles native tool registry inside ToolRuntime
+}
 const { AgentRegistry } = requireDshModuleSync('@deepseek-ai/dsh-agent')
 const { AgentLoop } = requireDshModuleSync('@deepseek-ai/dsh-agent-loop')
-const { LlmAdapter, LlmRuntime } = requireDshModuleSync('@deepseek-ai/dsh-llm')
+const { LlmAdapter, LlmRuntime, createUserMessage } = requireDshModuleSync('@deepseek-ai/dsh-llm')
 const { CommandRuntime } = requireDshModuleSync('@deepseek-ai/dsh-commands')
 const { SkillRegistry } = requireDshModuleSync('@deepseek-ai/dsh-skill')
 const PlanModeController = requireDshModuleSync('@deepseek-ai/dsh-plan-mode').default
@@ -85,6 +99,9 @@ class ScriptedIdeaAdapter extends LlmAdapter {
     this.requests.push(options)
     const response = this.responses.shift()
     if (!response) throw new Error('ScriptedIdeaAdapter ran out of responses')
+    if (typeof response.onEnter === 'function') {
+      await response.onEnter(options)
+    }
 
     let index = 0
     for (const block of response.blocks) {
@@ -108,6 +125,9 @@ class ScriptedIdeaAdapter extends LlmAdapter {
       }
       yield { type: 'block-end', index, block }
       index += 1
+    }
+    if (typeof response.beforeFinish === 'function') {
+      await response.beforeFinish(options)
     }
     yield { type: 'usage', usage: response.usage ?? { inputTokens: 200, outputTokens: 50, totalTokens: 250 } }
     yield { type: 'finish', reason: response.finish ?? { kind: 'stop' } }
@@ -133,12 +153,18 @@ try {
   const ctx = new Context()
   const { agentStream, clientStream } = createInMemoryStreamPair()
 
-  ctx.plugin(SessionProjectionRegistry)
   ctx.plugin(persistenceJsonl, { root: sessionsDir })
+  if (PersistedSessionDataService) {
+    ctx.plugin(PersistedSessionDataService)
+  }
+  ctx.plugin(SessionProjectionRegistry)
   ctx.plugin(SessionStore)
   ctx.plugin(TokenMeter)
   ctx.plugin(SystemPrompt, { personaPrefix: 'Test IDEA Agent.' })
   ctx.plugin(ToolRuntime)
+  if (toolRegistryNative) {
+    ctx.plugin(toolRegistryNative)
+  }
   ctx.plugin(AgentRegistry)
   ctx.plugin(LlmRuntime)
   ctx.plugin(ApprovalService, { policy: 'ask' })
@@ -238,6 +264,14 @@ try {
   )
 
   await new Promise((r) => setTimeout(r, 150))
+
+  // Register a DSH Desktop fallback approval handler AFTER dsh-acp-idea so it receives
+  // approvals whenever dsh-acp-idea correctly calls `next()` for non-IDEA turns.
+  const desktopApprovals = []
+  ctx.on('approval/request', (request) => {
+    desktopApprovals.push(request)
+    return Promise.resolve('allowed-once')
+  })
 
   // Connect a real ACP Client acting as IntelliJ IDEA
   const receivedUpdates = []
@@ -535,7 +569,272 @@ try {
   )
   console.log('ok 6 - active session/load reuse, blank session suppression, session/list, and cold session/load replay verified')
 
+  // 9. Turn isolation + approval routing + Strategy A fail-fast while DSH Desktop runs a turn
+  const liveAgent = ctx.agents.get(sessionId)
+  assert.ok(liveAgent, 'session is active in ctx.agents after session/load')
+
+  receivedUpdates.length = 0
+  permissionRequests.length = 0
+  desktopApprovals.length = 0
+
+  const desktopEntered = Promise.withResolvers()
+  const releaseDesktopTurn = Promise.withResolvers()
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        desktopEntered.resolve()
+        await releaseDesktopTurn.promise
+      },
+      blocks: [
+        { type: 'reasoning', text: 'Desktop private reasoning', chunks: ['Desktop private ', 'reasoning'] },
+        { type: 'text', text: 'Desktop editing file', chunks: ['Desktop ', 'editing file'] },
+        {
+          type: 'tool-call',
+          id: 'tc-desktop-edit',
+          name: 'demo_edit',
+          arguments: JSON.stringify({ file_path: 'src/Main.java', old_string: 'v3', new_string: 'v4' }),
+        },
+      ],
+      finish: { kind: 'tool-calls' },
+    },
+    {
+      blocks: [{ type: 'text', text: 'Desktop turn complete.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+
+  // Simulate DSH Desktop continuing the shared live session
+  liveAgent.followup(
+    createUserMessage({
+      content: [{ type: 'text', text: 'Desktop turn 2: bump to v4' }],
+      source: { kind: 'user' },
+    }),
+  )
+  await desktopEntered.promise
+
+  // Strategy A: IDEA prompt while DSH Desktop is running must fail fast with a clear message
+  await assert.rejects(
+    () =>
+      rpc.request(acpSdk.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: 'text', text: 'Concurrent prompt from IDEA' }],
+      }),
+    /currently running in DSH Desktop/,
+    'IDEA prompt while DSH Desktop is running must fail fast',
+  )
+
+  // Stray IDEA cancel while DSH Desktop owns the active turn must NOT cancel Desktop's turn
+  await rpc.notify(acpSdk.methods.agent.session.cancel, { sessionId })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(liveAgent.status, 'running', 'IDEA cancel must not abort an external DSH Desktop turn')
+
+  releaseDesktopTurn.resolve()
+  await liveAgent.whenIdle()
+  await new Promise((r) => setTimeout(r, 50))
+
+  // Zero content/tool leaks to IDEA during Desktop's turn, and approval went to Desktop (not IDEA!)
+  const leakedUpdates = receivedUpdates.filter((u) =>
+    ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(
+      u.update.sessionUpdate,
+    ),
+  )
+  assert.equal(leakedUpdates.length, 0, 'DSH Desktop turn output/tools must not leak into IDEA')
+  assert.equal(permissionRequests.length, 0, 'DSH Desktop approval must not be hijacked by IDEA')
+  assert.equal(desktopApprovals.length, 1, 'DSH Desktop fallback approval handler received its own approval')
+  console.log('ok 7 - turn isolation, Desktop approval routing, Strategy A busy fail-fast, and cancel isolation verified')
+
+  // 10. Continuing in IDEA after DSH Desktop finished (without reloading) emits synced-context notice once
+  receivedUpdates.length = 0
+  adapter.requests.length = 0
+  adapter.responses = [
+    {
+      blocks: [{ type: 'text', text: 'Continuing smoothly in IDEA.', chunks: ['Continuing ', 'smoothly in IDEA.'] }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  const afterDesktopRes = await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'IDEA turn 3 after Desktop' }],
+  })
+  assert.equal(afterDesktopRes.stopReason, 'end_turn')
+  const sawDesktopContext = adapter.requests[0].messages.some(
+    (m) => m.role === 'user' && (m.content ?? []).some((b) => b.text?.includes('Desktop turn 2: bump to v4')),
+  )
+  assert.ok(sawDesktopContext, 'IDEA turn 3 sees DSH Desktop turn 2 in model context')
+  const afterDesktopText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content.text)
+    .join('')
+  assert.ok(
+    afterDesktopText.includes('Synced context: 1 turn completed in DSH Desktop'),
+    'IDEA receives concise synced-context notice before reply',
+  )
+  assert.ok(afterDesktopText.includes('Continuing smoothly in IDEA.'))
+
+  // Next consecutive IDEA turn must NOT repeat the synced-context notice
+  receivedUpdates.length = 0
+  adapter.responses = [{ blocks: [{ type: 'text', text: 'Steady IDEA turn.' }], finish: { kind: 'stop' } }]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'IDEA turn 4' }],
+  })
+  const steadyText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content.text)
+    .join('')
+  assert.ok(!steadyText.includes('Synced context:'), 'synced-context notice must not repeat without new external turns')
+  console.log('ok 8 - cross-end context continuity and one-shot synced-context notice verified')
+
+  // 11. IDEA turn running while DSH Desktop queues next turn: IDEA settles without hanging on Desktop's turn
+  receivedUpdates.length = 0
+  const desktopQueuedEntered = Promise.withResolvers()
+  const releaseQueuedDesktop = Promise.withResolvers()
+  adapter.responses = [
+    {
+      beforeFinish: async () => {
+        // Queue a Desktop follow-up turn while IDEA's turn is still running
+        liveAgent.followup(
+          createUserMessage({
+            content: [{ type: 'text', text: 'Desktop queued turn while IDEA ran' }],
+            source: { kind: 'user' },
+          }),
+        )
+      },
+      blocks: [{ type: 'text', text: 'IDEA turn finished cleanly.' }],
+      finish: { kind: 'stop' },
+    },
+    {
+      onEnter: async () => {
+        desktopQueuedEntered.resolve()
+        await releaseQueuedDesktop.promise
+      },
+      blocks: [{ type: 'text', text: 'Desktop queued reply must stay in Desktop.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+
+  const ideaTurnPromise = rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'IDEA turn before Desktop queue' }],
+  })
+  await desktopQueuedEntered.promise
+  // IDEA's prompt MUST settle BEFORE `releaseQueuedDesktop` is resolved!
+  const ideaTurnRes = await ideaTurnPromise
+  assert.equal(ideaTurnRes.stopReason, 'end_turn', 'IDEA turn settled without blocking on queued Desktop turn')
+
+  releaseQueuedDesktop.resolve()
+  await liveAgent.whenIdle()
+  await new Promise((r) => setTimeout(r, 50))
+  const ideaTurnText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content.text)
+    .join('')
+  assert.ok(ideaTurnText.includes('IDEA turn finished cleanly.'))
+  assert.ok(
+    !ideaTurnText.includes('Desktop queued reply must stay in Desktop.'),
+    'queued Desktop turn output must not leak into IDEA',
+  )
+  console.log('ok 9 - IDEA turn settles cleanly when DSH Desktop queues a follow-up turn')
+
+  // 12. Cross-end handoff: IDEA closes -> DSH Desktop resumes & runs -> IDEA session/load attaches cleanly
   await rpc.request(acpSdk.methods.agent.session.close, { sessionId })
+  assert.equal(ctx.agents.get(sessionId), undefined, 'idle IDEA-owned session disposed on close')
+
+  const desktopHandle = await ctx.agents.resume({
+    resumeSessionId: sessionId,
+    agentOptions: { provider: 'scripted', model: 'model-fast' },
+  })
+  adapter.responses = [{ blocks: [{ type: 'text', text: 'Desktop-owned reply.' }], finish: { kind: 'stop' } }]
+  desktopHandle.agent.followup(
+    createUserMessage({
+      content: [{ type: 'text', text: 'Desktop-owned turn after IDEA closed' }],
+      source: { kind: 'user' },
+    }),
+  )
+  await desktopHandle.agent.whenIdle()
+
+  // Now IDEA loads the session that is ALREADY active in DSH Desktop!
+  receivedUpdates.length = 0
+  const attachLoadRes = await rpc.request(acpSdk.methods.agent.session.load, {
+    sessionId,
+    cwd: workspaceDir,
+    mcpServers: [],
+  })
+  assert.ok(attachLoadRes.configOptions.length >= 1, 'session/load attached to live Desktop session')
+  const replayedText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'user_message_chunk' || u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content?.text ?? '')
+    .join('\n')
+  assert.ok(replayedText.includes('Desktop-owned turn after IDEA closed'), 'attached load replayed Desktop user prompt')
+  assert.ok(replayedText.includes('Desktop-owned reply.'), 'attached load replayed Desktop assistant reply')
+
+  // IDEA can continue chatting on the attached session
+  receivedUpdates.length = 0
+  adapter.responses = [{ blocks: [{ type: 'text', text: 'Attached IDEA reply!' }], finish: { kind: 'stop' } }]
+  const attachedPromptRes = await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'Continue after attaching in IDEA' }],
+  })
+  assert.equal(attachedPromptRes.stopReason, 'end_turn')
+  const attachedReplyText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content.text)
+    .join('')
+  assert.equal(attachedReplyText, 'Attached IDEA reply!')
+
+  // Closing the attached IDEA tab must detach WITHOUT disposing Desktop's live Agent!
+  await rpc.request(acpSdk.methods.agent.session.close, { sessionId })
+  assert.equal(
+    ctx.agents.get(sessionId),
+    desktopHandle.agent,
+    'closing attached IDEA view must not dispose live DSH Desktop Agent',
+  )
+  await desktopHandle.dispose()
+
+  // Also verify closing an IDEA-created session while DSH Desktop is mid-turn detaches without aborting Desktop
+  const s2Res = await rpc.request(acpSdk.methods.agent.session.new, { cwd: workspaceDir, mcpServers: [] })
+  const s2Id = s2Res.sessionId
+  adapter.responses = [{ blocks: [{ type: 'text', text: 's2 turn 1' }], finish: { kind: 'stop' } }]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId: s2Id,
+    prompt: [{ type: 'text', text: 'start s2' }],
+  })
+  const s2Agent = ctx.agents.get(s2Id)
+  const s2DesktopEntered = Promise.withResolvers()
+  const s2DesktopRelease = Promise.withResolvers()
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        s2DesktopEntered.resolve()
+        await s2DesktopRelease.promise
+      },
+      blocks: [{ type: 'text', text: 's2 desktop turn survived IDEA close' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  s2Agent.followup(
+    createUserMessage({
+      content: [{ type: 'text', text: 's2 desktop turn' }],
+      source: { kind: 'user' },
+    }),
+  )
+  await s2DesktopEntered.promise
+  await rpc.request(acpSdk.methods.agent.session.close, { sessionId: s2Id })
+  assert.equal(ctx.agents.get(s2Id), s2Agent, 'closing IDEA tab during active Desktop turn detaches without disposing')
+  assert.equal(s2Agent.status, 'running', 'Desktop turn remains running after IDEA tab closes')
+  s2DesktopRelease.resolve()
+  await s2Agent.whenIdle()
+  const s2Events = s2Agent.session.snapshotEvents(0, s2Agent.session.seq)
+  assert.ok(
+    s2Events.some(
+      (ev) =>
+        ev.type === 'assistant/message' &&
+        (ev.data?.message?.content ?? []).some((b) => b.text?.includes('s2 desktop turn survived IDEA close')),
+    ),
+    'Desktop turn completed cleanly after IDEA detached',
+  )
+  console.log('ok 10 - cross-end live Desktop attach, non-destructive detach, and mid-turn close protection verified')
+
   console.log('\nALL LIVE DSH-ACP-IDEA INTEGRATION CHECKS PASSED!')
   process.exit(0)
 } finally {

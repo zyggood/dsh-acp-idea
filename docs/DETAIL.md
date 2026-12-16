@@ -11,7 +11,7 @@ English | [中文](DETAIL.zh-CN.md)
   - Real-time token streaming (`agent/assistant-stream` -> `agent_thought_chunk` & `agent_message_chunk`, deduplicated)
   - Native Diff review & click-to-navigate `locations` bridged from DSH `ToolDefinition.presentCall` / `presentResult`
   - Full `embeddedContext: true` (`resource`, `resource_link`, raster `image`)
-  - Clean session lifecycle: blank speculative sessions are never flushed or listed; active `session/load` handoffs succeed seamlessly; real sessions auto-attach to matching Desktop Workspaces
+  - Clean session lifecycle & cross-end handoff: blank speculative sessions are never flushed or listed; real sessions auto-attach to matching Desktop Workspaces; strict per-turn isolation prevents Desktop turns/approvals from colliding with IDEA, fails fast when Desktop is mid-turn, and lets `session/load` attach seamlessly to already-active Desktop sessions with non-destructive detach on close
   - DSH Agent Preset mounting & pre-first-turn switching (`agent_preset` configOption + `/preset`, locked after first turn to match DSH semantics)
   - Modes (`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`), Todo -> ACP `plan`, slash command & user-invocable DSH skill (`/skill-name`) completion & execution with live `skills/change` refresh, 4-option permissions + `exit_plan_mode` review
   - IDEA `AIR_CLI_*` / `IJ_*` env & `PATH` forwarding plus fail-soft MCP mounting for `jetbrains_air_ide`

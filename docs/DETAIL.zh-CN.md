@@ -11,7 +11,7 @@
   - 逐 Token 实时流式输出（思考过程 `agent_thought_chunk` + 正文 `agent_message_chunk`，严格去重）
   - 复用 DSH 工具 `presentCall` / `presentResult`，输出语义 `kind`、绝对路径 `locations` 与结构化 `{ type: "diff" }` 触发 IDEA 原生 Diff 审阅
   - 完整支持 IDEA 选区/`@文件` 嵌入上下文（`embeddedContext: true`）
-  - 完整历史会话管理（`session/list` 过滤空白幽灵会话、`session/load` 历史回放与活跃会话无缝接管、`session_info_update` 自动标题）
+  - 完整历史会话管理与跨端接力：`session/list` 过滤空白幽灵会话；按轮次严格隔离流式输出、工具事件与权限审批，DSH Desktop 正在运行轮次时 IDEA 侧快速提示不串台；支持 `session/load` 直接附着到 Desktop 已激活的会话并完整回放历史，关闭标签仅安全解绑不销毁 Desktop 活跃 Agent
   - 自动归入匹配的 Desktop 工作区（`workspaceRegistry.resolveByPath`），不再堆积空会话到「未分组」
   - 支持 DSH Agent Preset 挂载与首条消息前切换（`agent_preset` + `/preset`，首轮开始后自动锁定）
   - 支持 Mode 切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`）、Todo → ACP `plan`、斜杠命令与用户可调用 DSH Skill（`/skill-name`）自动补全及动态刷新、4 档权限弹窗与 `exit_plan_mode` 规划审批

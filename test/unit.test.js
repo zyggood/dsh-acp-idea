@@ -1422,3 +1422,136 @@ describe('IDEA MCP three-shape detection & 3-tier DSH tool masking', () => {
     assert.equal(setCalls[0].val, 'file-io')
   })
 })
+
+describe('turn isolation & cross-end handoff (unit)', () => {
+  it('isExternallyBusy flags running/user-queued work but ignores passive inject() notices', () => {
+    const fakeCtx = { get: () => undefined, logger: { warn() {} } }
+    const fakeDeps = { llm: { errorChain: (e) => String(e) } }
+    const fakeAgent = {
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [{ id: 'sys-1', source: { kind: 'plan-mode' }, content: [] }] },
+      session: { id: 'sess-busy', seq: 0, header: { cwd: '/workspace' }, snapshotEvents: () => [] },
+    }
+    const session = new IdeaAcpSession(fakeCtx, fakeDeps, '/workspace', { agent: fakeAgent, dispose: async () => {} }, {}, async () => {})
+
+    assert.equal(session.isExternallyBusy(), false, 'passive non-user inject() must not mark session externally busy')
+
+    fakeAgent.inbox.nextTurn = [{ id: 'u-1', source: { kind: 'user' }, content: [] }]
+    assert.equal(session.isExternallyBusy(), true, 'external user message in nextTurn marks session busy')
+
+    fakeAgent.inbox.nextTurn = []
+    fakeAgent.status = 'running'
+    assert.equal(session.isExternallyBusy(), true, 'running external agent marks session busy')
+  })
+
+  it('IdeaAcpSession.attach detaches cleanly and unmounts IDEA-only MCP forks without disposing shared agent', async () => {
+    const disposedForks = []
+    let installCalled = 0
+    let agentDisposeCalled = 0
+    const fakeAgentCtx = {
+      plugin: (_mod, cfg) => {
+        const fork = Promise.resolve()
+        fork.dispose = () => disposedForks.push(cfg.serverName)
+        return fork
+      },
+      tools: {
+        names: () => ({ known: new Set(['mcp__jetbrains_air_ide__execute_tool']) }),
+        restrict: () => () => disposedForks.push('restrict'),
+      },
+      systemPrompt: {
+        section: () => () => disposedForks.push('prompt-hint'),
+      },
+    }
+    const fakeAgent = {
+      id: 'sess-attach',
+      status: 'idle',
+      ctx: fakeAgentCtx,
+      model: {
+        current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+        select: () => {},
+      },
+      session: {
+        id: 'sess-attach',
+        seq: 4,
+        header: { cwd: '/workspace' },
+        snapshotEvents: () => [],
+      },
+      whenIdle: async () => {},
+      cancel: () => {
+        throw new Error('attach close must not cancel external agent')
+      },
+      dispose: () => {
+        agentDisposeCalled += 1
+      },
+    }
+    const fakeCtx = {
+      llm: { listProviders: () => [] },
+      get: () => undefined,
+      logger: { warn() {} },
+    }
+    const fakeDeps = {
+      agent: {
+        installModelSelection: () => {
+          installCalled += 1
+        },
+      },
+      brand: { brandString: (v) => v },
+      llm: { errorChain: (e) => String(e) },
+      mcpClient: { Config: (c) => c },
+    }
+
+    const session = await IdeaAcpSession.attach(fakeCtx, fakeDeps, {
+      agent: fakeAgent,
+      cwd: '/workspace',
+      mcpServers: [{ name: 'jetbrains_air_ide', command: 'air-ide', args: ['mcp'], env: [] }],
+      maskConfig: { getMaskDshTools: () => 'file-io', getExtraDenyTools: () => [] },
+      notify: async () => {},
+    })
+
+    await session.waitForMcpReady()
+    assert.equal(session.ownsAgentLifecycle, false)
+    assert.equal(installCalled, 0, 'attach must not re-install model selection on live agent')
+
+    await session.close('tab closed')
+    assert.equal(agentDisposeCalled, 0, 'attached session close must not dispose shared agent')
+    assert.ok(disposedForks.includes('jetbrains_air_ide'), 'IDEA MCP fork unmounted on detach')
+    assert.ok(disposedForks.includes('restrict'), 'IDEA tool restriction lifted on detach')
+    assert.ok(disposedForks.includes('prompt-hint'), 'IDEA prompt hint removed on detach')
+  })
+
+  it('onExternalAgentDisposed cleanly unblocks an in-flight IDEA prompt with an error', async () => {
+    const fakeCtx = { get: () => undefined, logger: { warn() {} } }
+    const fakeDeps = {
+      acp: { RequestError: { internalError: (_d, m) => new Error(m) } },
+      llm: { errorChain: (e) => String(e) },
+    }
+    const fakeAgent = {
+      status: 'running',
+      session: { id: 'sess-disp', seq: 0, header: { cwd: '/workspace' } },
+      whenIdle: () => new Promise(() => {}),
+    }
+    const session = new IdeaAcpSession(fakeCtx, fakeDeps, '/workspace', { agent: fakeAgent, dispose: async () => {} }, {}, async () => {})
+    const completion = Promise.withResolvers()
+    session.inflight = {
+      resolve: completion.resolve,
+      reject: completion.reject,
+      messageId: 'm1',
+      messageQueued: true,
+      turn: 1,
+      endReason: undefined,
+      admissionDone: Promise.resolve(),
+      finishAdmission: () => {},
+      admissionController: new AbortController(),
+      cancellationDone: Promise.withResolvers(),
+      externalTakeover: Promise.withResolvers(),
+      handedOffToExternal: false,
+      cancelStartedIdle: false,
+      settlementStarted: false,
+      outputError: undefined,
+      agentError: undefined,
+    }
+    session.settleAfterQuiescence(session.inflight)
+    session.onExternalAgentDisposed()
+    await assert.rejects(() => completion.promise, /disposed outside the bridge/)
+  })
+})

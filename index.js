@@ -43,7 +43,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.2'
+const AGENT_VERSION = '0.1.3'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -190,6 +190,12 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     return record?.owns(liveAgent) === true ? record : undefined
   }
 
+  /** Match only when this IDEA connection owns the Agent's currently active turn. */
+  const ownedActiveTurnRecord = (liveAgent) => {
+    const record = ownedRecord(liveAgent)
+    return record?.ownsActiveTurn() === true ? record : undefined
+  }
+
   const assertOpen = () => {
     if (closed) throw internalError('the ACP bridge has been disposed')
   }
@@ -238,6 +244,15 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     ownedRecord(liveAgent)?.onAgentStatus(status)
   })
 
+  on('agent/disposed', ({ agent: liveAgent }) => {
+    const record = ownedRecord(liveAgent)
+    if (record === undefined) return
+    const sessionId = liveAgent?.session?.id
+    if (sessions.get(sessionId) === record) sessions.delete(sessionId)
+    if (bridgeRegistry.get(sessionId)?.record === record) bridgeRegistry.delete(sessionId)
+    record.onExternalAgentDisposed()
+  })
+
   on('llm/adapters-updated', () => {
     for (const record of sessions.values()) record.topologyChanged()
   })
@@ -259,8 +274,9 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   })
 
   // Enhanced interactive approval bridge with session-level allow_always / reject_always.
+  // Strictly scoped to turns owned by this IDEA prompt so DSH Desktop turns keep their own UI prompts.
   on('approval/request', (request, next) => {
-    const record = ownedRecord(request.agent)
+    const record = ownedActiveTurnRecord(request.agent)
     if (record === undefined) return next()
 
     const remembered = record.permissionMemory.check(request.toolName)
@@ -279,8 +295,9 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   })
 
   // Bridge single-select user-questions (including `exit_plan_mode` plan review!) into ACP permissions.
+  // Strictly scoped to turns owned by this IDEA prompt so DSH Desktop turns keep their own UI prompts.
   on('user-questions/request', (request, next) => {
-    const record = ownedRecord(request.agent)
+    const record = ownedActiveTurnRecord(request.agent)
     if (record === undefined || !canBridgeUserQuestion(request)) return next()
 
     return record.drainUpdates().then(() => {
@@ -340,38 +357,70 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       }
     }
 
-    if (activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
+    if (activating.has(sessionId)) {
+      throw invalidParams(`session is already active: ${sessionId}`)
+    }
+    const existingLiveAgent = ctx.agents.get(sessionId)
+    if (existingLiveAgent === undefined && ctx.sessions.get(sessionId) !== undefined) {
       throw invalidParams(`session is already active: ${sessionId}`)
     }
     activating.add(sessionId)
     try {
-      const persisted = (await persistence.stat(sessionId, { signal }))?.header
-      if (persisted === undefined || persisted.origin === 'subagent' || persisted.parentSession !== undefined) {
-        throw invalidParams(`session is not loadable: ${sessionId}`)
-      }
-      if (!(await sameDirectory(persisted.cwd, params.cwd))) {
-        throw invalidParams(`session cwd does not match: ${params.cwd}`)
-      }
-
       const route = resolveDefaultRoute(ctx, config)
       let record
-      try {
-        record = await IdeaAcpSession.resume(ctx, deps, {
-          sessionId,
-          cwd: params.cwd,
-          mcpServers: params.mcpServers ?? [],
-          agentPreset: config.agentPreset,
-          persistedPreset: persisted.agentPreset,
-          clientEnv,
-          maskConfig,
-          agentOptions: agentOptionsFor(route),
-          fallbackSelection: initialSelectionFor(route),
-          signal,
-          notify,
-        })
-      } catch (error) {
-        if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
-        throw error
+
+      // Case C: Already active in DSH Desktop (`ctx.agents.get(sessionId)` exists).
+      // Attach IDEA as a non-owning view so the user can seamlessly hand off from
+      // Desktop back to IDEA without `session is already active` errors.
+      if (existingLiveAgent !== undefined) {
+        const header = existingLiveAgent.session?.header
+        if (header === undefined || header.origin === 'subagent' || header.parentSession !== undefined) {
+          throw invalidParams(`session is not loadable: ${sessionId}`)
+        }
+        if (!(await sameDirectory(header.cwd, params.cwd))) {
+          throw invalidParams(`session cwd does not match: ${params.cwd}`)
+        }
+        try {
+          record = await IdeaAcpSession.attach(ctx, deps, {
+            agent: existingLiveAgent,
+            cwd: params.cwd,
+            mcpServers: params.mcpServers ?? [],
+            clientEnv,
+            maskConfig,
+            fallbackSelection: initialSelectionFor(route),
+            notify,
+          })
+        } catch (error) {
+          if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
+          throw error
+        }
+      } else {
+        const persisted = (await persistence.stat(sessionId, { signal }))?.header
+        if (persisted === undefined || persisted.origin === 'subagent' || persisted.parentSession !== undefined) {
+          throw invalidParams(`session is not loadable: ${sessionId}`)
+        }
+        if (!(await sameDirectory(persisted.cwd, params.cwd))) {
+          throw invalidParams(`session cwd does not match: ${params.cwd}`)
+        }
+
+        try {
+          record = await IdeaAcpSession.resume(ctx, deps, {
+            sessionId,
+            cwd: params.cwd,
+            mcpServers: params.mcpServers ?? [],
+            agentPreset: config.agentPreset,
+            persistedPreset: persisted.agentPreset,
+            clientEnv,
+            maskConfig,
+            agentOptions: agentOptionsFor(route),
+            fallbackSelection: initialSelectionFor(route),
+            signal,
+            notify,
+          })
+        } catch (error) {
+          if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
+          throw error
+        }
       }
 
       if (!(await sameDirectory(record.agent.session.header.cwd, params.cwd))) {
