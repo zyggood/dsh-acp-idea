@@ -37,6 +37,7 @@ function parseArgs(argv) {
     provider: '',
     model: '',
     node: '',
+    maskDshTools: '',
     useIdeaMcp: true,
     trace: '',
     dryRun: false,
@@ -53,6 +54,7 @@ function parseArgs(argv) {
     else if (arg === '--provider' && argv[i + 1]) opts.provider = argv[++i]
     else if (arg === '--model' && argv[i + 1]) opts.model = argv[++i]
     else if (arg === '--node' && argv[i + 1]) opts.node = argv[++i]
+    else if (arg === '--mask-dsh-tools' && argv[i + 1]) opts.maskDshTools = argv[++i]
     else if (arg === '--trace' && argv[i + 1]) opts.trace = resolve(argv[++i])
     else if (arg === '--config' && argv[i + 1]) opts.configPath = resolve(argv[++i])
   }
@@ -71,6 +73,7 @@ if (opts.help) {
       '  --node <path>       Explicit Node.js >= 22 executable path (auto-detected by default)',
       '  --provider <id>     Default DSH provider (inherits Desktop config or deepseek-official)',
       '  --model <id>        Default DSH model (inherits Desktop config or deepseek-v4-flash)',
+      '  --mask-dsh-tools <mode>  off | file-io | file-and-search (for standalone CLI fallback)',
       '  --no-idea-mcp       Disable IDEA built-in MCP server exposure (use_idea_mcp: false)',
       '  --trace <file>      Enable JSON-RPC trace logging to a file for debugging',
       '  --config <path>     Custom acp.json path (default: ~/.jetbrains/acp.json)',
@@ -122,6 +125,9 @@ if (existsSync(opts.configPath)) {
 }
 
 const args = [LAUNCHER_PATH, '--runtime', opts.runtime, '--provider', provider, '--model', model]
+if (opts.maskDshTools) {
+  args.push('--mask-dsh-tools', opts.maskDshTools)
+}
 if (opts.trace) {
   args.push('--trace', opts.trace)
 }

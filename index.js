@@ -27,7 +27,7 @@ import {
 } from './lib/codec.js'
 import { supportsAcpImagePrompts } from './lib/content.js'
 import { startDesktopAcpBridge } from './lib/desktop-bridge.js'
-import { loadDshDepsSync } from './lib/dsh-runtime.js'
+import { loadDshDepsSync, requireDshModuleSync } from './lib/dsh-runtime.js'
 import { AcpMcpConfigError } from './lib/mcp.js'
 import { AcpModelConfigError } from './lib/model-control.js'
 import { AcpModeError } from './lib/modes.js'
@@ -43,13 +43,61 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.1'
+const AGENT_VERSION = '0.1.2'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
 
 /** Core DSH services required by the interactive ACP bridge. */
 export const inject = ['agents', 'llm', 'sessionPersistence', 'sessions']
+
+function applySchemaLabels(node, en, zh) {
+  if (typeof node?.i18n === 'function') return node.i18n({ en, zh })
+  if (typeof node?.description === 'function') return node.description(en)
+  return node
+}
+
+function createPluginConfigSchema() {
+  try {
+    const mod = requireDshModuleSync('@deepseek-ai/schemastery')
+    const Schema = mod?.default ?? mod
+    if (typeof Schema?.object !== 'function') return undefined
+
+    const maskMode = applySchemaLabels(
+      Schema.union([
+        applySchemaLabels(Schema.const('off'), 'Off — keep all DSH built-in tools', '关闭 — 保留全部 DSH 内置工具'),
+        applySchemaLabels(
+          Schema.const('file-io'),
+          'File I/O — mask DSH read / edit / write / apply_patch when IDEA MCP is active',
+          '屏蔽文件读写 — 当 IDEA MCP 就绪时屏蔽 DSH 的 read / edit / write / apply_patch',
+        ),
+        applySchemaLabels(
+          Schema.const('file-and-search'),
+          'File & Search — mask DSH file I/O plus glob / grep when IDEA MCP is active',
+          '屏蔽文件读写与搜索 — 当 IDEA MCP 就绪时屏蔽文件读写与 glob / grep',
+        ),
+      ]).default('off'),
+      'Mask overlapping DSH built-in tools in IDEA sessions (automatically fail-open when IDEA MCP is unavailable)',
+      '在 IDEA 会话中屏蔽与 IDEA MCP 功能重叠的 DSH 内置工具（IDEA MCP 未连接时自动回退保留）',
+    )
+
+    const extraDeny = applySchemaLabels(
+      Schema.array(Schema.string()).default([]),
+      'Extra DSH built-in tool names to mask when masking mode is enabled',
+      '开启屏蔽模式时额外屏蔽的 DSH 内置工具名列表',
+    )
+
+    return Schema.object({
+      maskDshTools: typeof maskMode.volatile === 'function' ? maskMode.volatile() : maskMode,
+      extraDenyTools: typeof extraDeny.volatile === 'function' ? extraDeny.volatile() : extraDeny,
+    })
+  } catch {
+    return undefined
+  }
+}
+
+/** Live plugin configuration schema surfaced in DSH Desktop Plugin Settings. */
+export const Config = createPluginConfigSchema()
 
 /**
  * Resolve the effective default provider/model for newly created sessions.
@@ -126,6 +174,10 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   const persistence = ctx.sessionPersistence
   const logger = ctx.logger
   const sessionListPageSize = resolveSessionListPageSize(config.sessionListPageSize)
+  const maskConfig = {
+    getMaskDshTools: () => config.maskDshTools,
+    getExtraDenyTools: () => config.extraDenyTools,
+  }
   const sessions = new Map()
   const activating = new Set()
   const listeners = []
@@ -194,8 +246,16 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     for (const record of sessions.values()) record.pushAvailableCommands()
   })
 
+  on('skills/change', () => {
+    for (const record of sessions.values()) record.pushAvailableCommands()
+  })
+
   on('permission-presets/catalog-changed', () => {
     for (const record of sessions.values()) record.emitModeChangeIfNeeded()
+  })
+
+  on('tools/change', () => {
+    for (const record of sessions.values()) record.onToolsChanged()
   })
 
   // Enhanced interactive approval bridge with session-level allow_always / reject_always.
@@ -303,6 +363,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           agentPreset: config.agentPreset,
           persistedPreset: persisted.agentPreset,
           clientEnv,
+          maskConfig,
           agentOptions: agentOptionsFor(route),
           fallbackSelection: initialSelectionFor(route),
           signal,
@@ -398,6 +459,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           mcpServers: params.mcpServers ?? [],
           agentPreset: config.agentPreset,
           clientEnv,
+          maskConfig,
           agentOptions: agentOptionsFor(route),
           fallbackSelection: initialSelectionFor(route),
           signal,
@@ -636,6 +698,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
  *   host?: string,
  *   port?: number,
  *   endpointPath?: string,
+ *   maskDshTools?: 'off' | 'file-io' | 'file-and-search',
+ *   extraDenyTools?: string[],
  * }} [rawConfig]
  */
 export function apply(ctx, rawConfig = {}) {

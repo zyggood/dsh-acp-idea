@@ -14,8 +14,19 @@
   - 完整历史会话管理（`session/list` 过滤空白幽灵会话、`session/load` 历史回放与活跃会话无缝接管、`session_info_update` 自动标题）
   - 自动归入匹配的 Desktop 工作区（`workspaceRegistry.resolveByPath`），不再堆积空会话到「未分组」
   - 支持 DSH Agent Preset 挂载与首条消息前切换（`agent_preset` + `/preset`，首轮开始后自动锁定）
-  - 支持 Mode 切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`）、Todo → ACP `plan`、斜杠命令自动补全与直执行、4 档权限弹窗与 `exit_plan_mode` 规划审批
+  - 支持 Mode 切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`）、Todo → ACP `plan`、斜杠命令与用户可调用 DSH Skill（`/skill-name`）自动补全及动态刷新、4 档权限弹窗与 `exit_plan_mode` 规划审批
   - 自动透传 IDEA 注入的 `AIR_CLI_*` / `IJ_*` 环境变量与 `PATH`，并对 MCP 采用 fail-soft 挂载，兼容 `jetbrains_air_ide` 内置 MCP
+  - **IDEA MCP 三态自适应 + 可选重叠工具屏蔽（`maskDshTools`）**：可在 DSH Desktop 插件设置中即时切换三档（`off` / `file-io` / `file-and-search`），仅在 `jetbrains_air_ide` 确认就绪时屏蔽与 IDEA 重叠的 DSH 本地工具（失败自动 fail-open 回退），并自动识别 IDEA 的纯路由 `execute_tool`、独立直出、混合三种工具形态注入精准提示词
+
+## 插件设置（`maskDshTools`）
+
+在 DSH Desktop **插件管理 → IDEA 原生 ACP 桥接** 中可直接热修改 `maskDshTools`（无需重启）：
+
+- `off`（默认）：保留全部 DSH 内置工具。
+- `file-io`（推荐用于企业透明加密环境）：当 `jetbrains_air_ide` 就绪时，仅在 IDEA 会话内屏蔽 DSH 的 `read` / `edit` / `write` / `apply_patch`（保留 `glob`、`grep` 与 `pwsh`/`bash`），让文件读写直走白名单内的 IDEA VFS。
+- `file-and-search`：在 `file-io` 基础上进一步屏蔽 `glob` 和 `grep`，文件检索也走 IDEA 索引。
+
+> 小技巧（IntelliJ IDEA 2026.3+）：在 IDEA **Settings → Tools → MCP Server → Exposed Tools** 中将 `read_file`、`apply_patch`、`create_new_file` 等设为 **Enabled** 可直接暴露结构化 JSON Schema；保持默认 **Router-only mode** 时插件也会自动注入 `execute_tool` 子命令与 `--paramName value` 用法指南。
 
 ## 在 IntelliJ IDEA 中接入
 

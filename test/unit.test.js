@@ -31,7 +31,13 @@ import {
   isAfterSessionListCursor,
   turnEndToStopReason,
 } from '../lib/codec.js'
-import { buildAvailableCommandsUpdate, tryExecutePresetCommand, tryExecuteSlashCommand } from '../lib/commands.js'
+import {
+  buildAvailableCommandsUpdate,
+  listUserInvocableSkills,
+  resolveAvailableCommandsUpdate,
+  tryExecutePresetCommand,
+  tryExecuteSlashCommand,
+} from '../lib/commands.js'
 import {
   AcpContentError,
   admitAcpPrompt,
@@ -41,6 +47,17 @@ import {
   supportsAcpImagePrompts,
 } from '../lib/content.js'
 import { AcpModelControl, encodeModelValue } from '../lib/model-control.js'
+import {
+  FILE_IO_DSH_TOOLS,
+  SEARCH_DSH_TOOLS,
+  buildIdeaMcpPromptHint,
+  computeDshDenyList,
+  disposeIdeaSessionTools,
+  inspectIdeaMcpTools,
+  normalizeExtraDenyTools,
+  normalizeMaskDshTools,
+  reconcileIdeaSessionTools,
+} from '../lib/idea-tools.js'
 import { IDEA_MCP_PROMPT_HINT, mountAcpMcpServers } from '../lib/mcp.js'
 import { AcpModeControl, AcpModeError, PLAN_MODE_ID } from '../lib/modes.js'
 import {
@@ -358,6 +375,172 @@ describe('commands bridge', () => {
     assert.deepEqual(res, { handled: true, ok: true, text: 'Compacted 42%.' })
     const unknown = await tryExecuteSlashCommand(fakeCtx, {}, '/unknown', new AbortController().signal)
     assert.equal(unknown, undefined)
+  })
+
+  it('merges user-invocable DSH skills into available_commands_update without clobbering commands', async () => {
+    const capturedLookups = []
+    const fakeAgent = { id: 'agent-1', session: { header: { cwd: '/workspace/demo' } } }
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'commands') {
+          return {
+            list: () => [{ name: 'compact', description: 'Compact context' }],
+          }
+        }
+        if (k === 'agentPresets') {
+          return {
+            serviceFor: () => undefined,
+          }
+        }
+        if (k === 'workingDirectory') {
+          return {
+            host: () => undefined,
+            get: () => '/workspace/active',
+          }
+        }
+        if (k === 'skills') {
+          return {
+            list: async (opts) => {
+              capturedLookups.push(opts)
+              return [
+                {
+                  name: 'compact',
+                  description: 'Shadowed by command',
+                  invocation: { modelInvocable: true, userInvocable: true },
+                },
+                {
+                  name: 'pms-worktime-bug',
+                  description: 'Query PMS worktime\nand bug stats',
+                  invocation: { modelInvocable: true, userInvocable: true },
+                },
+                {
+                  name: 'manual-deploy',
+                  description: 'Run manual deploy checklist',
+                  invocation: { modelInvocable: false, userInvocable: true },
+                },
+                {
+                  name: 'hidden-model-skill',
+                  description: 'Should not show in slash menu',
+                  invocation: { modelInvocable: true, userInvocable: false },
+                },
+              ]
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const update = await resolveAvailableCommandsUpdate(fakeCtx, fakeAgent, { cwd: '/workspace/fallback' })
+    assert.equal(capturedLookups.length, 1)
+    assert.equal(capturedLookups[0].cwd, '/workspace/active')
+    assert.equal(capturedLookups[0].scope, fakeAgent)
+
+    assert.deepEqual(
+      update.availableCommands.map((c) => c.name),
+      ['compact', 'preset', 'pms-worktime-bug', 'manual-deploy'],
+    )
+    const pms = update.availableCommands.find((c) => c.name === 'pms-worktime-bug')
+    assert.equal(pms.description, '[Skill] Query PMS worktime and bug stats')
+    assert.deepEqual(pms.input, { hint: '[instructions]' })
+
+    const manual = update.availableCommands.find((c) => c.name === 'manual-deploy')
+    assert.equal(manual.description, '[Skill · user-only] Run manual deploy checklist')
+  })
+
+  it('prefers preset-scoped skill registry and fails soft when skills.list throws', async () => {
+    const fakeAgent = { id: 'agent-2', session: { header: { cwd: '/workspace/demo' } } }
+    const scopedSkills = {
+      list: async () => [
+        {
+          name: 'preset-only-skill',
+          description: 'Scoped skill',
+          invocation: { modelInvocable: true, userInvocable: true },
+        },
+      ],
+    }
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'agentPresets') {
+          return {
+            serviceFor: (agent, service) => (agent === fakeAgent && service === 'skills' ? scopedSkills : undefined),
+          }
+        }
+        if (k === 'skills') {
+          return {
+            list: async () => {
+              throw new Error('global registry should not be called when preset provides one')
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const skills = await listUserInvocableSkills(fakeCtx, fakeAgent)
+    assert.deepEqual(
+      skills.map((s) => s.name),
+      ['preset-only-skill'],
+    )
+
+    const failingCtx = {
+      get: (k) =>
+        k === 'skills'
+          ? {
+              list: async () => {
+                throw new Error('disk unreadable')
+              },
+            }
+          : k === 'commands'
+            ? { list: () => [{ name: 'plan', description: 'Plan mode' }] }
+            : undefined,
+    }
+    const fallbackUpdate = await resolveAvailableCommandsUpdate(failingCtx, fakeAgent)
+    assert.deepEqual(fallbackUpdate.availableCommands, [{ name: 'plan', description: 'Plan mode' }])
+  })
+
+  it('IdeaAcpSession.pushAvailableCommands ignores stale out-of-order skill snapshots', async () => {
+    const first = Promise.withResolvers()
+    const second = Promise.withResolvers()
+    let call = 0
+    const emitted = []
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'commands') return { list: () => [{ name: 'compact', description: 'Compact' }] }
+        if (k === 'skills') {
+          return {
+            list: () => {
+              call += 1
+              return call === 1 ? first.promise : second.promise
+            },
+          }
+        }
+        return undefined
+      },
+      logger: { warn() {} },
+    }
+    const fakeHandle = {
+      agent: { session: { id: 'sess-seq', header: { cwd: '/workspace/demo' } } },
+      dispose: async () => {},
+    }
+    const fakeDeps = { llm: { errorChain: (e) => String(e) } }
+    const session = new IdeaAcpSession(fakeCtx, fakeDeps, '/workspace/demo', fakeHandle, {}, async (n) => {
+      emitted.push(n)
+    })
+
+    const p1 = session.pushAvailableCommands()
+    const p2 = session.pushAvailableCommands()
+
+    second.resolve([{ name: 'newer-skill', description: 'Newer', invocation: { modelInvocable: true, userInvocable: true } }])
+    await p2
+    first.resolve([{ name: 'stale-skill', description: 'Stale', invocation: { modelInvocable: true, userInvocable: true } }])
+    await p1
+
+    assert.equal(emitted.length, 1, 'stale first resolution must not overwrite newer update')
+    assert.deepEqual(
+      emitted[0].update.availableCommands.map((c) => c.name),
+      ['compact', 'newer-skill'],
+    )
   })
 })
 
@@ -940,5 +1123,302 @@ describe('parallel background MCP mount & standalone runtime fallback priority',
       findCliPkgJson: () => cliPkg,
     })
     assert.equal(noDesktopFallback.kind, 'cli')
+  })
+})
+
+describe('IDEA MCP three-shape detection & 3-tier DSH tool masking', () => {
+  it('normalizes maskDshTools modes, volatile wrappers, and extraDenyTools safely', () => {
+    assert.equal(normalizeMaskDshTools(undefined), 'off')
+    assert.equal(normalizeMaskDshTools('invalid-mode'), 'off')
+    assert.equal(normalizeMaskDshTools('file-io'), 'file-io')
+    assert.equal(normalizeMaskDshTools({ get: () => ' FILE-AND-SEARCH ' }), 'file-and-search')
+
+    assert.deepEqual(normalizeExtraDenyTools(['foo', 'run_code', 'foo', '  bar  ', '']), ['foo', 'bar'])
+    assert.deepEqual(normalizeExtraDenyTools({ get: () => 'alpha, run_code, beta' }), ['alpha', 'beta'])
+
+    assert.deepEqual(computeDshDenyList('off', ['pwsh']), [])
+    assert.deepEqual(computeDshDenyList('file-io'), [...FILE_IO_DSH_TOOLS])
+    assert.deepEqual(computeDshDenyList('file-and-search'), [...FILE_IO_DSH_TOOLS, ...SEARCH_DSH_TOOLS])
+    assert.deepEqual(computeDshDenyList('file-io', ['glob', 'run_code']), [...FILE_IO_DSH_TOOLS, 'glob'])
+  })
+
+  it('classifies router-only, direct, hybrid, unavailable, and none IDEA MCP shapes accurately', () => {
+    const makeCtx = (toolNames) => ({
+      tools: {
+        names: () => ({ known: new Set(toolNames), restrictable: new Set(['read', 'edit', 'write', 'apply_patch', 'glob', 'grep', 'pwsh']) }),
+      },
+    })
+
+    // 1. No IDEA MCP server
+    assert.equal(inspectIdeaMcpTools(makeCtx(['read', 'pwsh']), ['other_mcp']).mode, 'none')
+
+    // 2. IDEA MCP server mounted fail-soft, but 0 tools exposed (disconnected)
+    const unavailable = inspectIdeaMcpTools(makeCtx(['read', 'pwsh']), ['jetbrains_air_ide'])
+    assert.equal(unavailable.mode, 'unavailable')
+    assert.equal(buildIdeaMcpPromptHint(unavailable, { maskMode: 'file-io', deniedTools: [] }), undefined)
+
+    // 3. Router-only (IDEA 2026.3 default ACP mode)
+    const routerOnly = inspectIdeaMcpTools(
+      makeCtx(['read', 'edit', 'pwsh', 'mcp__jetbrains_air_ide__execute_tool']),
+      ['jetbrains_air_ide'],
+    )
+    assert.equal(routerOnly.mode, 'router-only')
+    assert.equal(routerOnly.routerTool, 'mcp__jetbrains_air_ide__execute_tool')
+    const routerPrompt = buildIdeaMcpPromptHint(routerOnly, {
+      maskMode: 'file-io',
+      deniedTools: ['read', 'edit', 'write', 'apply_patch'],
+    })
+    assert.ok(routerPrompt.includes('NO `help` or `list` subcommand'))
+    assert.ok(routerPrompt.includes('read_file --file_path'))
+    assert.ok(routerPrompt.includes('apply_patch --input'))
+    assert.ok(routerPrompt.includes('create_new_file --pathInProject'))
+    assert.ok(routerPrompt.includes('intentionally disabled'))
+
+    // 4. Direct tools (Router-only disabled or IDEA 2025.2/2026.2)
+    const direct = inspectIdeaMcpTools(
+      makeCtx([
+        'read',
+        'pwsh',
+        'mcp__jetbrains_air_ide__read_file',
+        'mcp__jetbrains_air_ide__apply_patch',
+        'mcp__jetbrains_air_ide__create_new_file',
+      ]),
+      ['jetbrains_air_ide'],
+    )
+    assert.equal(direct.mode, 'direct')
+    assert.equal(direct.routerTool, undefined)
+    assert.equal(direct.directTools.length, 3)
+    const directPrompt = buildIdeaMcpPromptHint(direct, { maskMode: 'off', deniedTools: [] })
+    assert.ok(directPrompt.includes('mcp__jetbrains_air_ide__read_file'))
+    assert.ok(directPrompt.includes('structured JSON arguments'))
+    assert.ok(!directPrompt.includes('Router entry'), 'direct mode must not inject execute_tool CLI syntax table')
+
+    // 5. Hybrid (selected tools Enabled + remaining Router-only via execute_tool)
+    const hybrid = inspectIdeaMcpTools(
+      makeCtx([
+        'read',
+        'pwsh',
+        'mcp__jetbrains_air_ide__read_file',
+        'mcp__jetbrains_air_ide__apply_patch',
+        'mcp__jetbrains_air_ide__execute_tool',
+      ]),
+      ['jetbrains_air_ide'],
+    )
+    assert.equal(hybrid.mode, 'hybrid')
+    assert.equal(hybrid.routerTool, 'mcp__jetbrains_air_ide__execute_tool')
+    assert.deepEqual(hybrid.directSubcommands, ['apply_patch', 'read_file'])
+    const hybridPrompt = buildIdeaMcpPromptHint(hybrid, {
+      maskMode: 'file-io',
+      deniedTools: ['read', 'edit', 'write', 'apply_patch'],
+    })
+    assert.ok(hybridPrompt.includes('Directly exposed IDE MCP tools'))
+    assert.ok(hybridPrompt.includes('mcp__jetbrains_air_ide__read_file'))
+    assert.ok(hybridPrompt.includes('Router entry `mcp__jetbrains_air_ide__execute_tool'))
+    assert.ok(!hybridPrompt.includes('- `read_file --file_path'), 'hybrid mode omits already-direct subcommands from router table')
+    assert.ok(hybridPrompt.includes('create_new_file --pathInProject'), 'hybrid mode keeps remaining router-only subcommands')
+  })
+
+  it('fails open when IDEA MCP has 0 tools, masks on reconnect, and hot-updates when volatile config changes', () => {
+    const knownTools = new Set(['read', 'edit', 'write', 'apply_patch', 'glob', 'grep', 'pwsh'])
+    const activeRestrictions = []
+    const activeSections = []
+    let currentMode = 'file-io'
+    const volatileMode = { get: () => currentMode }
+
+    const fakeAgentCtx = {
+      tools: {
+        names: () => ({ known: new Set(knownTools), restrictable: new Set(knownTools) }),
+        restrict: (filter) => {
+          activeRestrictions.push(filter)
+          return () => {
+            const idx = activeRestrictions.indexOf(filter)
+            if (idx !== -1) activeRestrictions.splice(idx, 1)
+          }
+        },
+      },
+      systemPrompt: {
+        section: (sec) => {
+          activeSections.push(sec)
+          return () => {
+            const idx = activeSections.indexOf(sec)
+            if (idx !== -1) activeSections.splice(idx, 1)
+          }
+        },
+      },
+    }
+
+    const state = {}
+    // Step 1: IDEA MCP disconnected (0 tools) -> MUST fail-open (no restrict, no prompt)
+    const res1 = reconcileIdeaSessionTools(fakeAgentCtx, undefined, {
+      mountedServers: ['jetbrains_air_ide'],
+      maskDshTools: volatileMode,
+      state,
+    })
+    assert.deepEqual(res1.deniedTools, [])
+    assert.equal(activeRestrictions.length, 0)
+    assert.equal(activeSections.length, 0)
+
+    // Step 2: IDEA MCP connects in background with execute_tool -> masks file-io & injects router-only prompt
+    knownTools.add('mcp__jetbrains_air_ide__execute_tool')
+    const res2 = reconcileIdeaSessionTools(fakeAgentCtx, undefined, {
+      mountedServers: ['jetbrains_air_ide'],
+      maskDshTools: volatileMode,
+      state,
+    })
+    assert.deepEqual(res2.deniedTools, ['read', 'edit', 'write', 'apply_patch'])
+    assert.equal(activeRestrictions.length, 1)
+    assert.deepEqual(activeRestrictions[0].deny, ['read', 'edit', 'write', 'apply_patch'])
+    assert.equal(activeSections.length, 1)
+    assert.ok(activeSections[0].text.includes('execute_tool'))
+
+    // Step 3: Live switch in Desktop Plugin Settings -> file-and-search
+    currentMode = 'file-and-search'
+    const res3 = reconcileIdeaSessionTools(fakeAgentCtx, undefined, {
+      mountedServers: ['jetbrains_air_ide'],
+      maskDshTools: volatileMode,
+      state,
+    })
+    assert.deepEqual(res3.deniedTools, ['read', 'edit', 'write', 'apply_patch', 'glob', 'grep'])
+    assert.equal(activeRestrictions.length, 1)
+    assert.equal(activeSections.length, 1)
+
+    // Step 4: Live switch back to off -> lifts restriction while keeping IDEA MCP hint
+    currentMode = 'off'
+    const res4 = reconcileIdeaSessionTools(fakeAgentCtx, undefined, {
+      mountedServers: ['jetbrains_air_ide'],
+      maskDshTools: volatileMode,
+      state,
+    })
+    assert.deepEqual(res4.deniedTools, [])
+    assert.equal(activeRestrictions.length, 0)
+    assert.equal(activeSections.length, 1)
+    assert.ok(!activeSections[0].text.includes('intentionally disabled'))
+
+    // Step 5: Dispose cleans everything up
+    disposeIdeaSessionTools(state)
+    assert.equal(activeRestrictions.length, 0)
+    assert.equal(activeSections.length, 0)
+  })
+
+  it('registers Desktop Plugin Manager plugins.bundle.config slot from lib/client.js', async () => {
+    const { readFileSync } = await import('node:fs')
+    const vm = await import('node:vm')
+    const clientCode = readFileSync(resolve(import.meta.dirname, '..', 'lib', 'client.js'), 'utf8')
+
+    let loadedDef
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load: (def) => {
+            loadedDef = def
+          },
+        },
+      },
+    }
+    vm.runInNewContext(clientCode, sandbox)
+    assert.equal(loadedDef?.id, 'dsh-acp-idea')
+    assert.equal(typeof loadedDef?.factory, 'function')
+
+    const stateSlots = []
+    let cursor = 0
+    const mockReact = {
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+      useState: (init) => {
+        const idx = cursor++
+        if (!(idx in stateSlots)) stateSlots[idx] = typeof init === 'function' ? init() : init
+        return [
+          stateSlots[idx],
+          (next) => {
+            stateSlots[idx] = typeof next === 'function' ? next(stateSlots[idx]) : next
+          },
+        ]
+      },
+      useEffect: (fn) => {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') cleanup()
+      },
+      useCallback: (fn) => fn,
+    }
+    const clientPlugin = loadedDef.factory((id) => {
+      if (id === 'react') return mockReact
+      throw new Error(`unexpected require: ${id}`)
+    })
+    assert.equal(clientPlugin.name, 'acp-idea-client')
+    assert.deepEqual([...clientPlugin.inject], ['slots', 'locale'])
+
+    const registeredSlots = []
+    const registeredLocales = []
+    const setCalls = []
+    const mockForm = {
+      getSnapshot: () => ({
+        status: 'ready',
+        writable: true,
+        revision: 1,
+        value: { maskDshTools: 'off', extraDenyTools: [] },
+      }),
+      subscribe: () => () => {},
+      set: async (key, val) => {
+        setCalls.push({ key, val })
+        return true
+      },
+    }
+    const mockCtx = {
+      get: (service) => {
+        if (service === 'locale') {
+          return {
+            register: (ns, dicts) => {
+              registeredLocales.push({ ns, langs: Object.keys(dicts) })
+              return () => {}
+            },
+            bind: () => (k) => k,
+            getSnapshot: () => ({ language: 'zh' }),
+            subscribe: () => () => {},
+          }
+        }
+        if (service === 'configForms') {
+          return {
+            describe: () => ({ getSnapshot: () => ({ view: { namespaces: [{ ns: 'acp-idea' }] } }) }),
+            get: (ns) => (ns === 'acp-idea' ? mockForm : null),
+          }
+        }
+        return undefined
+      },
+      effect: (fn) => fn(),
+      slots: {
+        inject: (_slotName, cb) => cb(),
+        register: (opts, Comp) => {
+          registeredSlots.push({ opts, Comp })
+          return () => {}
+        },
+      },
+    }
+
+    clientPlugin.apply(mockCtx)
+    assert.equal(registeredLocales.length, 1)
+    assert.equal(registeredLocales[0].ns, 'acp-idea')
+    assert.deepEqual([...registeredLocales[0].langs], ['zh', 'en'])
+    assert.equal(registeredSlots.length, 1)
+    assert.equal(registeredSlots[0].opts.name, 'plugins.bundle.config')
+    assert.equal(registeredSlots[0].opts.key, 'dsh-acp-idea')
+
+    // Render pass 1 runs useEffect (syncs status='ready' from mockForm); pass 2 renders active radios
+    cursor = 0
+    registeredSlots[0].Comp()
+    cursor = 0
+    const tree = registeredSlots[0].Comp()
+    const findButtons = (node, out = []) => {
+      if (!node || typeof node !== 'object') return out
+      if (node.type === 'button' && node.props?.role === 'radio') out.push(node)
+      for (const child of node.children ?? []) findButtons(child, out)
+      return out
+    }
+    const radioButtons = findButtons(tree)
+    assert.equal(radioButtons.length, 3, 'should render 3 mode radio options (off / file-io / file-and-search)')
+    assert.equal(radioButtons[1].props.disabled, false, 'radio button should be enabled when form is ready & writable')
+    radioButtons[1].props.onClick()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(setCalls.length, 1)
+    assert.equal(setCalls[0].key, 'maskDshTools')
+    assert.equal(setCalls[0].val, 'file-io')
   })
 })

@@ -40,6 +40,7 @@ const { AgentRegistry } = requireDshModuleSync('@deepseek-ai/dsh-agent')
 const { AgentLoop } = requireDshModuleSync('@deepseek-ai/dsh-agent-loop')
 const { LlmAdapter, LlmRuntime } = requireDshModuleSync('@deepseek-ai/dsh-llm')
 const { CommandRuntime } = requireDshModuleSync('@deepseek-ai/dsh-commands')
+const { SkillRegistry } = requireDshModuleSync('@deepseek-ai/dsh-skill')
 const PlanModeController = requireDshModuleSync('@deepseek-ai/dsh-plan-mode').default
 const { ApprovalService } = requireDshModuleSync('@deepseek-ai/dsh-user-approval')
 const { UserQuestionService } = requireDshModuleSync('@deepseek-ai/dsh-user-questions')
@@ -143,6 +144,7 @@ try {
   ctx.plugin(ApprovalService, { policy: 'ask' })
   ctx.plugin(UserQuestionService)
   ctx.plugin(CommandRuntime)
+  ctx.plugin(SkillRegistry)
   ctx.plugin(PlanModeController, { section: 'Plan carefully before editing.' })
   ctx.plugin(toolTodo, { allowParallelInProgress: true })
   ctx.plugin(SessionTitleService, { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80 })
@@ -159,6 +161,22 @@ try {
     description: 'Echo input directly without calling the LLM',
     input: { hint: '<message>' },
     handler: ({ rawInput }) => ({ kind: 'success', text: `Echo:${rawInput}` }),
+  })
+
+  // Register user-invocable and non-user-invocable skills for testing skill discovery in IDEA
+  ctx.skills.register({
+    name: 'pms-worktime-bug',
+    description: 'Inspect PMS worktime and bug reports',
+    source: 'runtime',
+    content: 'Follow PMS worktime checklist.',
+    invocation: { modelInvocable: true, userInvocable: true },
+  })
+  ctx.skills.register({
+    name: 'internal-only-skill',
+    description: 'Hidden from user slash menu',
+    source: 'runtime',
+    content: 'Internal instructions.',
+    invocation: { modelInvocable: true, userInvocable: false },
   })
 
   // Register a rich Diff-presenting edit tool that also requests approval
@@ -273,7 +291,34 @@ try {
     cmdUpdate.update.availableCommands.some((c) => c.name === 'echo'),
     'registered /echo command is advertised to IDEA',
   )
-  console.log('ok 2 - session/new modes, configOptions, and available_commands_update verified')
+  assert.ok(
+    cmdUpdate.update.availableCommands.some((c) => c.name === 'pms-worktime-bug'),
+    'user-invocable DSH skill /pms-worktime-bug is advertised to IDEA',
+  )
+  assert.ok(
+    !cmdUpdate.update.availableCommands.some((c) => c.name === 'internal-only-skill'),
+    'non-user-invocable skill must not appear in available_commands_update',
+  )
+
+  // Dynamically register a new skill and verify `skills/change` re-pushes `available_commands_update`
+  const beforeSkillChangeCount = receivedUpdates.filter(
+    (u) => u.update.sessionUpdate === 'available_commands_update',
+  ).length
+  ctx.skills.register({
+    name: 'late-skill',
+    description: 'Dynamically registered skill',
+    source: 'runtime',
+    content: 'Dynamic instructions.',
+    invocation: { modelInvocable: true, userInvocable: true },
+  })
+  await new Promise((r) => setTimeout(r, 80))
+  const cmdUpdatesAfter = receivedUpdates.filter((u) => u.update.sessionUpdate === 'available_commands_update')
+  assert.ok(cmdUpdatesAfter.length > beforeSkillChangeCount, 'skills/change pushes refreshed available_commands_update')
+  assert.ok(
+    cmdUpdatesAfter.at(-1).update.availableCommands.some((c) => c.name === 'late-skill'),
+    'newly registered /late-skill appears in refreshed available_commands_update',
+  )
+  console.log('ok 2 - session/new modes, configOptions, and available_commands_update (commands + skills) verified')
 
   // 3. Direct slash command execution (no LLM call!)
   const cmdPromptRes = await rpc.request(acpSdk.methods.agent.session.prompt, {

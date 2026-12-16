@@ -13,8 +13,19 @@ English | [中文](DETAIL.zh-CN.md)
   - Full `embeddedContext: true` (`resource`, `resource_link`, raster `image`)
   - Clean session lifecycle: blank speculative sessions are never flushed or listed; active `session/load` handoffs succeed seamlessly; real sessions auto-attach to matching Desktop Workspaces
   - DSH Agent Preset mounting & pre-first-turn switching (`agent_preset` configOption + `/preset`, locked after first turn to match DSH semantics)
-  - Modes (`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`), Todo -> ACP `plan`, slash command completion & execution, 4-option permissions + `exit_plan_mode` review
+  - Modes (`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`), Todo -> ACP `plan`, slash command & user-invocable DSH skill (`/skill-name`) completion & execution with live `skills/change` refresh, 4-option permissions + `exit_plan_mode` review
   - IDEA `AIR_CLI_*` / `IJ_*` env & `PATH` forwarding plus fail-soft MCP mounting for `jetbrains_air_ide`
+  - **Adaptive IDEA MCP & Optional Overlapping Tool Masking (`maskDshTools`)**: Configure in DSH Desktop Plugin Settings (`off` / `file-io` / `file-and-search`) to mask overlapping DSH local tools (`read`, `edit`, `write`, `apply_patch`, and optionally `glob`, `grep`) only when `jetbrains_air_ide` is active (automatic fail-open), and automatically adapt prompt guidance for IDEA's `router-only` (`execute_tool`), `direct`, and `hybrid` MCP tool layouts
+
+## Settings (`maskDshTools`)
+
+In DSH Desktop **Plugins -> IDEA ACP Bridge**, you can configure `maskDshTools` live (no restart required):
+
+- `off` (default): Keep all DSH built-in tools.
+- `file-io`: When `jetbrains_air_ide` is connected, mask DSH `read`, `edit`, `write`, and `apply_patch` (keeps `glob`, `grep`, and `pwsh`/`bash`) — ideal for enterprise transparent-encryption environments where IntelliJ IDEA is whitelisted.
+- `file-and-search`: Also mask DSH `glob` and `grep` so file search runs through IntelliJ IDEA's index.
+
+> Tip (IntelliJ IDEA 2026.3+): In IDEA **Settings -> Tools -> MCP Server -> Exposed Tools**, setting `read_file`, `apply_patch`, and `create_new_file` to **Enabled** exposes structured JSON schemas directly; leaving them in **Router-only mode** is also supported automatically via `execute_tool`.
 
 ## Connect IntelliJ IDEA
 

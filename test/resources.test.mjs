@@ -50,6 +50,7 @@ for (const required of ['index.js', 'lib', 'bin', 'cordis.patch.yml', 'locale/*.
 
 for (const declared of [
   'index.js',
+  'lib/client.js',
   'cordis.patch.yml',
   'locale/en.json',
   'locale/zh.json',
