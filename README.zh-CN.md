@@ -35,33 +35,39 @@
 
 ### 1. 在 DSH Desktop 中安装本插件（推荐）
 
-在 DeepSeek Harness Desktop 插件管理中安装 `github:zyggood/dsh-acp-idea`（或将本地目录 link 到 Desktop profile）。安装后会在 Desktop 中自动启用环回桥接，无需任何额外配置。
+在 DeepSeek Harness Desktop 的 **插件管理** 中搜索并安装 `dsh-acp-idea`，或直接通过命令行从 npm 安装：
+
+```bash
+dsh plugin --profile desktop add dsh-acp-idea
+```
+
+（也可使用 GitHub 源 `dsh plugin --profile desktop add github:zyggood/dsh-acp-idea`，或将本地源码目录 link 到 Desktop profile。）安装后会在 Desktop 中自动启用环回桥接，无需任何额外配置。
 
 ### 2. 一键写入 `~/.jetbrains/acp.json` 接入 IntelliJ IDEA
 
-在插件目录（或 `~/.dsh/profiles/desktop/node_modules/dsh-acp-idea`）下运行：
+直接运行已安装插件目录中的配置脚本（在源码目录中也可运行 `node bin/setup-idea.mjs`）：
 
 ```bash
 # 先预览生成的配置（不写文件）
-node bin/setup-idea.mjs --dry-run
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
 # 确认写入（如已有 acp.json 会自动备份）
-node bin/setup-idea.mjs
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 ```
 
 常用参数：
 
 ```bash
 # 指定运行时模式：auto（默认，优先连活 Desktop，回退 CLI）| bridge | cli | desktop
-node bin/setup-idea.mjs --runtime auto
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime auto
 
 # 自定义回退 CLI 时的默认模型，或开启协议抓包日志便于调试
-node bin/setup-idea.mjs --provider deepseek-official --model deepseek-v4-pro --trace ./acp-trace.log
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --provider deepseek-official --model deepseek-v4-pro --trace ./acp-trace.log
 ```
 
 完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，即可选择 **DeepSeek Harness (IDEA)** 开始使用。
 
-> 提示：如果只想独立命令行使用（不安装到 Desktop），直接执行 `node bin/setup-idea.mjs --runtime cli` 即可，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
+> 提示：如果只想独立命令行使用（不安装到 Desktop），可执行 `npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
 
 ## 测试与验证
 

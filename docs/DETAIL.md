@@ -29,10 +29,10 @@ In DSH Desktop **Plugins -> IDEA ACP Bridge**, you can configure `maskDshTools` 
 
 ## Connect IntelliJ IDEA
 
-After installing into DSH Desktop, run once from the plugin directory (backs up any existing `~/.jetbrains/acp.json`):
+Install `dsh-acp-idea` in DSH Desktop (`dsh plugin --profile desktop add dsh-acp-idea`), then run once (backs up any existing `~/.jetbrains/acp.json`):
 
 ```bash
-node bin/setup-idea.mjs
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 ```
 
 Then open **AI Chat** in IntelliJ IDEA and select **DeepSeek Harness (IDEA)**.

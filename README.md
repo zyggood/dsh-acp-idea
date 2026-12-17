@@ -20,16 +20,27 @@ While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` ex
 
 ## Quick Setup for IntelliJ IDEA
 
-1. Install `github:zyggood/dsh-acp-idea` into DeepSeek Harness Desktop (optional for standalone `--runtime cli` mode).
-2. Configure `~/.jetbrains/acp.json` (backs up any existing file automatically):
+### 1. Install `dsh-acp-idea` into DeepSeek Harness Desktop (recommended)
+
+Install `dsh-acp-idea` from npm in **DSH Desktop -> Plugins** or via CLI:
+
+```bash
+dsh plugin --profile desktop add dsh-acp-idea
+```
+
+*(GitHub fallback: `dsh plugin --profile desktop add github:zyggood/dsh-acp-idea`.)*
+
+### 2. Configure `~/.jetbrains/acp.json` (backs up any existing file automatically)
 
 ```bash
 # Preview generated ~/.jetbrains/acp.json
-node bin/setup-idea.mjs --dry-run
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
 # Apply (default --runtime auto connects to running Desktop or falls back to CLI)
-node bin/setup-idea.mjs
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 ```
+
+> Standalone CLI mode (without Desktop): install globally with `npm install -g dsh-acp-idea` and run `dsh-acp-idea-setup --runtime cli`.
 
 ## Tests
 

@@ -30,10 +30,10 @@
 
 ## 在 IntelliJ IDEA 中接入
 
-安装插件到 DSH Desktop 后，在插件目录下执行一次配置脚本（自动备份已有 `~/.jetbrains/acp.json`）：
+在 DSH Desktop 中安装 `dsh-acp-idea`（`dsh plugin --profile desktop add dsh-acp-idea`）后，执行一次配置脚本（自动备份已有 `~/.jetbrains/acp.json`）：
 
 ```bash
-node bin/setup-idea.mjs
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 ```
 
 完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，选择 **DeepSeek Harness (IDEA)** 即可使用。
