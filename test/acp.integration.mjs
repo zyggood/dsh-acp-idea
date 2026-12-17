@@ -325,6 +325,15 @@ try {
   assert.ok(newRes.modes.availableModes.some((m) => m.id === 'plan'), 'Plan mode is available')
   assert.ok(newRes.configOptions.some((o) => o.id === 'model'), 'Model config option advertised')
   assert.ok(newRes.configOptions.some((o) => o.id === 'reasoning_effort'), 'Reasoning effort option advertised')
+  const newModeOption = newRes.configOptions.find((o) => o.id === 'mode')
+  assert.ok(newModeOption, 'session/new advertises the ACP mode configOption')
+  assert.equal(newModeOption.category, 'mode', 'mode configOption carries category: mode')
+  assert.equal(newModeOption.type, 'select')
+  assert.ok(
+    newModeOption.options.some((o) => o.value === 'plan'),
+    'mode configOption exposes the plan mode',
+  )
+  assert.equal(newModeOption.currentValue, 'code', 'initial mode is the default code mode')
 
   // Wait briefly for microtask `available_commands_update`
   await new Promise((r) => setTimeout(r, 80))
@@ -484,6 +493,56 @@ try {
   assert.equal(desktopApprovals.length, 0, 'IDEA-owned approval must prepend before Desktop UI handler')
   console.log('ok 4 - streaming, embeddedContext, Diff/Locations, Plan, and allow_always verified')
 
+  // 4b. ACP `configOptions` mode selector drives permission modes (new IDEA toolbars)
+  receivedUpdates.length = 0
+  const setPlanConfigRes = await rpc.request(acpSdk.methods.agent.session.setConfigOption, {
+    sessionId,
+    configId: 'mode',
+    value: 'plan',
+  })
+  assert.equal(
+    setPlanConfigRes.configOptions.find((o) => o.id === 'mode').currentValue,
+    'plan',
+    'set_config_option(mode=plan) returns the refreshed mode option',
+  )
+  assert.ok(
+    receivedUpdates.some(
+      (u) => u.update.sessionUpdate === 'current_mode_update' && u.update.currentModeId === 'plan',
+    ),
+    'set_config_option(mode=plan) also pushes legacy current_mode_update',
+  )
+  assert.equal(
+    receivedUpdates.filter((u) => u.update.sessionUpdate === 'config_option_update').length,
+    0,
+    'set_config_option result already carries configOptions, so no duplicate push',
+  )
+
+  receivedUpdates.length = 0
+  const setCodeConfigRes = await rpc.request(acpSdk.methods.agent.session.setConfigOption, {
+    sessionId,
+    configId: 'mode',
+    value: 'code',
+  })
+  assert.equal(setCodeConfigRes.configOptions.find((o) => o.id === 'mode').currentValue, 'code')
+  assert.ok(
+    receivedUpdates.some(
+      (u) => u.update.sessionUpdate === 'current_mode_update' && u.update.currentModeId === 'code',
+    ),
+    'switching back to the normal mode pushes current_mode_update',
+  )
+
+  await assert.rejects(
+    () =>
+      rpc.request(acpSdk.methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: 'mode',
+        value: 'nonexistent-mode',
+      }),
+    /invalid params|unknown session mode/i,
+    'unknown mode value is mapped to an invalidParams ACP error',
+  )
+  console.log('ok 4b - mode configOption, set_config_option switching, and invalid mode rejection verified')
+
   // 5. Mode switch -> Plan Mode + exit_plan_mode approval
   receivedUpdates.length = 0
   permissionRequests.length = 0
@@ -521,6 +580,14 @@ try {
   assert.ok(
     receivedUpdates.some((u) => u.update.sessionUpdate === 'current_mode_update' && u.update.currentModeId !== 'plan'),
     'exiting plan mode automatically synced current_mode_update back out of plan',
+  )
+  assert.ok(
+    receivedUpdates.some(
+      (u) =>
+        u.update.sessionUpdate === 'config_option_update' &&
+        (u.update.configOptions ?? []).some((o) => o.id === 'mode' && o.currentValue !== 'plan'),
+    ),
+    'exiting plan mode also refreshes config_option_update so the IDEA mode selector follows',
   )
   console.log('ok 5 - Plan mode + exit_plan_mode review bridge verified')
 

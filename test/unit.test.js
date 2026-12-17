@@ -69,7 +69,7 @@ import {
   reconcileIdeaSessionTools,
 } from '../lib/idea-tools.js'
 import { IDEA_MCP_PROMPT_HINT, mountAcpMcpServers } from '../lib/mcp.js'
-import { AcpModeControl, AcpModeError, PLAN_MODE_ID } from '../lib/modes.js'
+import { AcpModeControl, AcpModeError, MODE_CONFIG_ID, PLAN_MODE_ID } from '../lib/modes.js'
 import {
   SessionPermissionMemory,
   buildApprovalPermissionRequest,
@@ -261,6 +261,17 @@ describe('plan (todo/write -> ACP plan)', () => {
 })
 
 describe('modes (planMode + permissionPresets)', () => {
+  const makePresetService = (options) => {
+    let current = options[0]
+    return {
+      catalog: () => ({ options: options.map((value) => ({ value, name: value })) }),
+      current: () => current,
+      set: (_session, preset) => {
+        current = preset
+      },
+    }
+  }
+
   it('exposes friendly modes and switches cleanly between Code and Plan', () => {
     let planActive = false
     let currentPreset = 'workspace-write'
@@ -312,6 +323,214 @@ describe('modes (planMode + permissionPresets)', () => {
     assert.equal(currentPreset, 'danger-full-access')
 
     assert.throws(() => ctrl.setMode('nonexistent'), AcpModeError)
+  })
+
+  it('builds a standard ACP mode configOption (category: mode)', () => {
+    let planActive = false
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'planMode') {
+          return { get: () => ({ active: planActive }), set: () => {} }
+        }
+        if (k === 'permissionPresets') {
+          return {
+            catalog: () => ({
+              options: [
+                { value: 'workspace-write', name: 'workspace-write' },
+                { value: 'read-only', name: 'read-only' },
+              ],
+            }),
+            current: () => 'workspace-write',
+            set: () => {},
+          }
+        }
+        return undefined
+      },
+    }
+    const ctrl = new AcpModeControl(fakeCtx, { session: {} })
+    const option = ctrl.configOption()
+
+    assert.equal(option.id, MODE_CONFIG_ID)
+    assert.equal(option.id, 'mode')
+    assert.equal(option.category, 'mode')
+    assert.equal(option.type, 'select')
+    assert.equal(option.currentValue, 'workspace-write')
+    assert.deepEqual(
+      option.options.map((o) => o.value),
+      ['workspace-write', 'plan', 'read-only'],
+    )
+    assert.equal(option.options[0].name, 'Code')
+    assert.ok(option.options[1].description)
+
+    planActive = true
+    assert.equal(ctrl.configOption().currentValue, PLAN_MODE_ID)
+
+    // No mode service at all -> no option advertised.
+    assert.equal(new AcpModeControl({ get: () => undefined }, { session: {} }).configOption(), undefined)
+  })
+
+  it('resolves preset-scoped planMode ahead of the disabled root service', () => {
+    const scopedPlan = { get: () => ({ active: false }), set: () => {} }
+    const rootPlan = { get: () => ({ active: false }), set: () => {} }
+    const agent = { session: {} }
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'agentPresets') {
+          return {
+            serviceFor: (target, service) =>
+              target === agent && service === 'planMode' ? scopedPlan : undefined,
+          }
+        }
+        if (k === 'planMode') return rootPlan
+        return undefined
+      },
+    }
+    const ctrl = new AcpModeControl(fakeCtx, agent)
+    assert.equal(ctrl.planMode, scopedPlan)
+    assert.ok(ctrl.state().availableModes.some((m) => m.id === PLAN_MODE_ID))
+  })
+
+  it('switches presets via permissionPresets.apply + approval.setPolicy, falling back to set', () => {
+    const calls = { apply: [], set: [], setPolicy: [] }
+    const agent = { session: { id: 'sess-apply' }, ctx: { get: () => undefined } }
+    let currentPreset = 'workspace-write'
+    const permissionPresets = {
+      catalog: () => ({
+        options: [{ value: 'workspace-write', name: 'workspace-write' }, { value: 'danger-full-access', name: 'danger-full-access' }],
+      }),
+      current: () => currentPreset,
+      apply: (session, name, setApproval) => {
+        calls.apply.push({ session, name })
+        currentPreset = name
+        setApproval(name === 'danger-full-access' ? 'never' : 'ask')
+      },
+      set: () => calls.set.push('set'),
+    }
+    const approval = {
+      setPolicy: (target, policy) => calls.setPolicy.push({ agent: target, policy }),
+    }
+    const fakeCtx = {
+      get: (k) => (k === 'permissionPresets' ? permissionPresets : k === 'approval' ? approval : undefined),
+    }
+
+    const ctrl = new AcpModeControl(fakeCtx, agent)
+    assert.equal(ctrl.setMode('danger-full-access'), 'danger-full-access')
+    assert.equal(calls.apply.length, 1)
+    assert.equal(calls.apply[0].session, agent.session)
+    assert.equal(calls.apply[0].name, 'danger-full-access')
+    assert.deepEqual(calls.setPolicy, [{ agent, policy: 'never' }])
+    assert.equal(calls.set.length, 0, 'apply path must not fall back to permissionPresets.set')
+
+    // Legacy/service without apply() -> smooth fallback to set()
+    const legacyCalls = []
+    const legacyPresets = makePresetService(['workspace-write', 'read-only'])
+    legacyPresets.set = (session, preset) => {
+      legacyCalls.push({ session, preset })
+      legacyPresets.current = () => preset
+    }
+    const legacyCtx = { get: (k) => (k === 'permissionPresets' ? legacyPresets : undefined) }
+    const legacyAgent = { session: { id: 'sess-legacy' } }
+    const legacyCtrl = new AcpModeControl(legacyCtx, legacyAgent)
+    assert.equal(legacyCtrl.setMode('read-only'), 'read-only')
+    assert.deepEqual(legacyCalls, [{ session: legacyAgent.session, preset: 'read-only' }])
+  })
+
+  it('advertises the mode configOption and syncs setConfig + sandbox/approval events', async () => {
+    let currentPreset = 'workspace-write'
+    const permissionPresets = {
+      catalog: () => ({
+        options: [
+          { value: 'workspace-write', name: 'workspace-write' },
+          { value: 'read-only', name: 'read-only' },
+          { value: 'danger-full-access', name: 'danger-full-access' },
+        ],
+      }),
+      current: () => currentPreset,
+      apply: (_session, name) => {
+        currentPreset = name
+      },
+    }
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'permissionPresets') return permissionPresets
+        if (k === 'approval') return { setPolicy: () => {} }
+        return undefined
+      },
+      logger: { warn() {} },
+    }
+    const emitted = []
+    const fakeModelControl = {
+      options: async () => [
+        { id: 'model', name: 'Model', type: 'select', currentValue: 'm', options: [{ value: 'm', name: 'm' }] },
+      ],
+      set: async () => {},
+    }
+    const fakeAgent = {
+      status: 'idle',
+      session: { id: 'sess-mode', seq: 0, header: { cwd: '/workspace' } },
+      ctx: { get: () => undefined },
+    }
+    const fakeDeps = { llm: { errorChain: (e) => String(e) } }
+    const session = new IdeaAcpSession(
+      fakeCtx,
+      fakeDeps,
+      '/workspace',
+      { agent: fakeAgent, dispose: async () => {} },
+      fakeModelControl,
+      async (notification) => {
+        emitted.push(notification)
+      },
+    )
+    const flush = async () => {
+      await new Promise((r) => setTimeout(r, 10))
+      await session.drainUpdates()
+    }
+    const modeOptionOf = (options) => options.find((o) => o.id === MODE_CONFIG_ID)
+
+    const initialMode = modeOptionOf(await session.configOptions())
+    assert.ok(initialMode, 'configOptions advertises the mode selector')
+    assert.equal(initialMode.category, 'mode')
+    assert.equal(initialMode.currentValue, 'workspace-write')
+
+    // setConfig('mode') switches the mode and returns the refreshed configOptions.
+    emitted.length = 0
+    const updatedMode = modeOptionOf(await session.setConfig('mode', 'read-only'))
+    assert.equal(updatedMode.currentValue, 'read-only')
+    await flush()
+    assert.deepEqual(
+      emitted.map((n) => n.update.sessionUpdate),
+      ['current_mode_update'],
+      'setConfig suppresses the duplicate config_option_update (its RPC result carries them)',
+    )
+    assert.equal(emitted[0].update.currentModeId, 'read-only')
+
+    // External `sandbox/mode` changes must sync both the legacy and modern selectors.
+    emitted.length = 0
+    currentPreset = 'danger-full-access'
+    session.onSessionEvent(fakeAgent.session, { type: 'sandbox/mode', data: { mode: 'danger-full-access' } })
+    await flush()
+    assert.ok(
+      emitted.some((n) => n.update.sessionUpdate === 'current_mode_update' && n.update.currentModeId === 'danger-full-access'),
+      'sandbox/mode pushes current_mode_update',
+    )
+    const pushedOptions = emitted.filter((n) => n.update.sessionUpdate === 'config_option_update')
+    assert.equal(pushedOptions.length, 1, 'sandbox/mode pushes one config_option_update')
+    assert.equal(modeOptionOf(pushedOptions[0].update.configOptions).currentValue, 'danger-full-access')
+
+    // `approval/policy` and `permission/preset` are synced the same way.
+    emitted.length = 0
+    currentPreset = 'workspace-write'
+    session.onSessionEvent(fakeAgent.session, { type: 'approval/policy', data: { policy: 'ask' } })
+    await flush()
+    assert.ok(emitted.some((n) => n.update.sessionUpdate === 'current_mode_update' && n.update.currentModeId === 'workspace-write'))
+    assert.ok(emitted.some((n) => n.update.sessionUpdate === 'config_option_update'))
+
+    emitted.length = 0
+    currentPreset = 'read-only'
+    session.onSessionEvent(fakeAgent.session, { type: 'permission/preset', data: { preset: 'read-only' } })
+    await flush()
+    assert.ok(emitted.some((n) => n.update.sessionUpdate === 'current_mode_update' && n.update.currentModeId === 'read-only'))
+    assert.ok(emitted.some((n) => n.update.sessionUpdate === 'config_option_update'))
   })
 })
 

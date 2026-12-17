@@ -45,6 +45,7 @@ function parseArgs(argv) {
     provider: process.env.DSH_ACP_IDEA_PROVIDER || 'deepseek-official',
     model: process.env.DSH_ACP_IDEA_MODEL || 'deepseek-v4-flash',
     maskDshTools: process.env.DSH_ACP_IDEA_MASK_DSH_TOOLS || '',
+    permissionMode: process.env.DSH_ACP_IDEA_PERMISSION_MODE || '',
     endpointPath: process.env.DSH_ACP_IDEA_ENDPOINT || '',
     traceLog: process.env.DSH_ACP_IDEA_TRACE_LOG || '',
     extraPatches: [],
@@ -64,6 +65,8 @@ function parseArgs(argv) {
       opts.model = argv[++i]
     } else if (arg === '--mask-dsh-tools' && argv[i + 1]) {
       opts.maskDshTools = argv[++i]
+    } else if (arg === '--permission-mode' && argv[i + 1]) {
+      opts.permissionMode = argv[++i]
     } else if (arg === '--endpoint' && argv[i + 1]) {
       opts.endpointPath = argv[++i]
     } else if (arg === '--trace' && argv[i + 1]) {
@@ -100,6 +103,7 @@ function buildLocalPatchYaml(opts) {
     `        provider: ${JSON.stringify(opts.provider)}`,
     `        model: ${JSON.stringify(opts.model)}`,
     ...(opts.maskDshTools ? [`        maskDshTools: ${JSON.stringify(opts.maskDshTools)}`] : []),
+    ...(opts.permissionMode ? [`        defaultPermissionMode: ${JSON.stringify(opts.permissionMode)}`] : []),
     '',
   ].join('\n')
 }
@@ -392,6 +396,8 @@ if (opts.help) {
       '  --provider <id>     Default LLM provider for cli/desktop fallback',
       '  --model <id>        Default LLM model for cli/desktop fallback',
       '  --mask-dsh-tools <mode>  off | file-io | file-and-search (standalone fallback)',
+      '  --permission-mode <preset>  Default permission mode for new sessions: read-only |',
+      '                             workspace-write | danger-full-access | auto (default: inherit DSH Desktop)',
       '  --endpoint <path>   Custom Desktop bridge endpoint.json path',
       '  --patch <path>      Extra Cordis patch overlay (repeatable)',
       '  --trace <file>      Log bidirectional JSON-RPC frames to a file for debugging',

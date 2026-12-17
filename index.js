@@ -43,7 +43,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.5'
+const AGENT_VERSION = '0.1.6'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -87,9 +87,37 @@ function createPluginConfigSchema() {
       '开启屏蔽模式时额外屏蔽的 DSH 内置工具名列表',
     )
 
+    const defaultPermissionMode = applySchemaLabels(
+      Schema.union([
+        applySchemaLabels(
+          Schema.const(''),
+          'Inherit — use the DSH Desktop default permission mode',
+          '继承 — 使用 DSH Desktop 的默认权限模式',
+        ),
+        applySchemaLabels(Schema.const('read-only'), 'Read-Only', '只读'),
+        applySchemaLabels(
+          Schema.const('workspace-write'),
+          'Workspace Write — edit files in the workspace with approval prompts',
+          '工作区内修改 — 在工作区内编辑文件并请求批准',
+        ),
+        applySchemaLabels(
+          Schema.const('danger-full-access'),
+          'Full Access — autonomous edits without approval prompts',
+          '完全访问 — 无需批准即可自动编辑',
+        ),
+        applySchemaLabels(Schema.const('auto'), 'Auto Review', '自动审查'),
+      ]).default(''),
+      'Default permission mode for new IDEA sessions (empty inherits the DSH Desktop default mode)',
+      '新建 IDEA 会话时使用的默认权限模式（留空表示继承 DSH Desktop 的默认权限模式）',
+    )
+
     return Schema.object({
       maskDshTools: typeof maskMode.volatile === 'function' ? maskMode.volatile() : maskMode,
       extraDenyTools: typeof extraDeny.volatile === 'function' ? extraDeny.volatile() : extraDeny,
+      defaultPermissionMode:
+        typeof defaultPermissionMode.volatile === 'function'
+          ? defaultPermissionMode.volatile()
+          : defaultPermissionMode,
     })
   } catch {
     return undefined
@@ -153,6 +181,25 @@ function resolveSessionListPageSize(value) {
     throw new Error('acp-idea: sessionListPageSize must be a positive safe integer')
   }
   return resolved
+}
+
+/**
+ * Read a possibly-volatile string config value (`volatile()` schema fields arrive as
+ * `{ get() }` handles in DSH Desktop Plugin Settings).
+ * @param {unknown} value
+ * @returns {string}
+ */
+function resolveConfigString(value) {
+  if (typeof value === 'string') return value
+  if (value && typeof value.get === 'function') {
+    try {
+      const live = value.get()
+      return typeof live === 'string' ? live : ''
+    } catch {
+      return ''
+    }
+  }
+  return ''
 }
 
 /**
@@ -277,7 +324,11 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   })
 
   on('permission-presets/catalog-changed', () => {
-    for (const record of sessions.values()) record.emitModeChangeIfNeeded()
+    for (const record of sessions.values()) {
+      record.emitModeChangeIfNeeded()
+      // Dynamic preset catalogs (e.g. `auto` coming online) must refresh the option list too.
+      record.topologyChanged()
+    }
   })
 
   on('tools/change', () => {
@@ -643,6 +694,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           cwd: params.cwd,
           mcpServers: params.mcpServers ?? [],
           agentPreset: config.agentPreset,
+          defaultPermissionMode: resolveConfigString(config.defaultPermissionMode),
           clientEnv,
           maskConfig,
           agentOptions: agentOptionsFor(route),
@@ -774,7 +826,11 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           configOptions: await record.setConfig(params.configId, params.value, signal),
         }
       } catch (error) {
-        if (error instanceof AcpModelConfigError || error instanceof AcpPresetError) {
+        if (
+          error instanceof AcpModelConfigError ||
+          error instanceof AcpPresetError ||
+          error instanceof AcpModeError
+        ) {
           throw invalidParams(error.message)
         }
         throw error
