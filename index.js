@@ -43,7 +43,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.3'
+const AGENT_VERSION = '0.1.4'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -167,6 +167,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   const clientEnv = bridgeMeta.clientEnv ?? {}
   /** Shared across all connections of this bridge so `session/load` can hand off cleanly. */
   const bridgeRegistry = bridgeMeta.bridgeRegistry ?? new Map()
+  /** Shared in-flight activation promises so concurrent `session/load` calls serialize instead of failing. */
+  const activatingPromises = bridgeMeta.activatingPromises ?? new Map()
 
   const invalidParams = (detail) => RequestError.invalidParams(undefined, detail)
   const internalError = (detail) => RequestError.internalError(undefined, detail)
@@ -179,7 +181,6 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     getExtraDenyTools: () => config.extraDenyTools,
   }
   const sessions = new Map()
-  const activating = new Set()
   const listeners = []
 
   let closed = false
@@ -190,10 +191,20 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     return record?.owns(liveAgent) === true ? record : undefined
   }
 
-  /** Match only when this IDEA connection owns the Agent's currently active turn. */
+  /** Match when this IDEA connection owns the Agent's (or its ancestor's) currently active turn. */
   const ownedActiveTurnRecord = (liveAgent) => {
-    const record = ownedRecord(liveAgent)
-    return record?.ownsActiveTurn() === true ? record : undefined
+    const direct = ownedRecord(liveAgent)
+    if (direct?.ownsActiveTurn() === true) return direct
+    // Walk subagent parentSession chain so subagents spawned by an IDEA prompt also route to IDEA.
+    let parentId = liveAgent?.session?.header?.parentSession
+    const visited = new Set()
+    for (let depth = 0; depth < 8 && parentId && !visited.has(parentId); depth += 1) {
+      visited.add(parentId)
+      const parentRecord = sessions.get(parentId)
+      if (parentRecord?.ownsActiveTurn() === true) return parentRecord
+      parentId = ctx.sessions?.get?.(parentId)?.header?.parentSession
+    }
+    return undefined
   }
 
   const assertOpen = () => {
@@ -214,8 +225,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     }
   }
 
-  const on = (event, handler) => {
-    const dispose = ctx.on(event, handler)
+  const on = (event, handler, options) => {
+    const dispose = options !== undefined ? ctx.on(event, handler, options) : ctx.on(event, handler)
     if (typeof dispose === 'function') listeners.push(dispose)
   }
 
@@ -274,40 +285,51 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   })
 
   // Enhanced interactive approval bridge with session-level allow_always / reject_always.
-  // Strictly scoped to turns owned by this IDEA prompt so DSH Desktop turns keep their own UI prompts.
-  on('approval/request', (request, next) => {
-    const record = ownedActiveTurnRecord(request.agent)
-    if (record === undefined) return next()
+  // Prepend before DSH Desktop's `dsh-api-remotes` waterfall hook so IDEA-owned turns prompt
+  // inside IDEA instead of Desktop UI, while non-IDEA turns fall straight through via `next()`.
+  on(
+    'approval/request',
+    (request, next) => {
+      const record = ownedActiveTurnRecord(request.agent)
+      if (record === undefined) return next()
 
-    const remembered = record.permissionMemory.check(request.toolName)
-    if (remembered !== undefined) {
-      return Promise.resolve(remembered)
-    }
+      const remembered = record.permissionMemory.check(request.toolName)
+      if (remembered !== undefined) {
+        return Promise.resolve(remembered)
+      }
 
-    return record.drainUpdates().then(() => {
-      const callRecord = record.getCallRecord(request.callId)
-      const params = buildApprovalPermissionRequest(record.agent.session.id, request, callRecord)
-      return conn
-        .request(methods.client.session.requestPermission, params, { signal: request.signal })
-        .then(({ outcome }) => record.permissionMemory.applyOutcome(request.toolName, outcome))
-        .catch(() => 'cancelled')
-    })
-  })
+      return record.drainUpdates().then(() => {
+        const callRecord = record.getCallRecord(request.callId)
+        const params = buildApprovalPermissionRequest(record.agent.session.id, request, callRecord)
+        return conn
+          .request(methods.client.session.requestPermission, params, { signal: request.signal })
+          .then(({ outcome }) => record.permissionMemory.applyOutcome(request.toolName, outcome))
+          .catch(() => 'cancelled')
+      })
+    },
+    { prepend: true },
+  )
 
-  // Bridge single-select user-questions (including `exit_plan_mode` plan review!) into ACP permissions.
-  // Strictly scoped to turns owned by this IDEA prompt so DSH Desktop turns keep their own UI prompts.
-  on('user-questions/request', (request, next) => {
-    const record = ownedActiveTurnRecord(request.agent)
-    if (record === undefined || !canBridgeUserQuestion(request)) return next()
+  // Bridge single-select user-questions (including `ask_user_question` and `exit_plan_mode` plan review!)
+  // into ACP permissions. Prepend before DSH Desktop's `dsh-api-remotes` waterfall hook so IDEA-owned
+  // turns ask inside IDEA, while Desktop-owned turns fall through via `next()`.
+  on(
+    'user-questions/request',
+    (request, next) => {
+      const record = ownedActiveTurnRecord(request.agent)
+      if (record === undefined || !canBridgeUserQuestion(request)) return next()
 
-    return record.drainUpdates().then(() => {
-      const { params, labelByOptionId, questionId } = buildQuestionPermissionRequest(
-        record.agent.session.id,
-        request,
-      )
-      return conn
-        .request(methods.client.session.requestPermission, params, { signal: request.signal })
-        .then(({ outcome }) => {
+      return record.drainUpdates().then(async () => {
+        const answers = []
+        for (let i = 0; i < request.questions.length; i += 1) {
+          const { params, labelByOptionId, questionId } = buildQuestionPermissionRequest(
+            record.agent.session.id,
+            request,
+            i,
+          )
+          const { outcome } = await conn.request(methods.client.session.requestPermission, params, {
+            signal: request.signal,
+          })
           if (!outcome || outcome.outcome === 'cancelled') {
             throw new Error('user question cancelled')
           }
@@ -315,18 +337,135 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           if (chosen === undefined) {
             throw new Error(`unknown option selected: ${outcome.optionId}`)
           }
-          return {
-            answers: [{ id: questionId, selected: [chosen] }],
-          }
-        })
+          answers.push({ id: questionId, selected: [chosen] })
+        }
+        return { answers }
+      })
+    },
+    { prepend: true },
+  )
+
+  /** Await a promise while respecting an optional AbortSignal. */
+  function awaitWithSignal(promise, signal) {
+    if (!signal) return promise
+    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+    return new Promise((resolvePromise, rejectPromise) => {
+      const onAbort = () => rejectPromise(signal.reason ?? new Error('aborted'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort)
+          resolvePromise(value)
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort)
+          rejectPromise(error)
+        },
+      )
     })
-  })
+  }
+
+  /**
+   * When `ctx.sessions.get(sessionId)` is transiently populated without `ctx.agents.get(sessionId)`
+   * (for example, while DSH Desktop is running async `setup()` inside `ctx.agents.resume()`),
+   * wait briefly for the live Agent to publish or the session entry to clear before failing.
+   */
+  async function waitForSessionAgentTransition(sessionId, signal, timeoutMs = 3000) {
+    const check = () => {
+      const agent = ctx.agents.get(sessionId)
+      const liveSession = ctx.sessions.get(sessionId)
+      const header = liveSession?.header
+      const isSubagent = header !== undefined && (header.origin === 'subagent' || header.parentSession !== undefined)
+      return { agent, liveSession, isSubagent }
+    }
+
+    let state = check()
+    if (state.agent !== undefined || state.liveSession === undefined || state.isSubagent) {
+      return state
+    }
+
+    let wake
+    const disposeCreated = ctx.on?.('agent/created', ({ agent: created }) => {
+      if (created?.session?.id === sessionId || created?.id === sessionId) {
+        wake?.()
+      }
+    })
+    const deadline = Date.now() + timeoutMs
+    try {
+      while (Date.now() < deadline) {
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted')
+        await awaitWithSignal(
+          new Promise((resolveSleep) => {
+            const timer = setTimeout(() => {
+              wake = undefined
+              resolveSleep()
+            }, 50)
+            wake = () => {
+              clearTimeout(timer)
+              wake = undefined
+              resolveSleep()
+            }
+          }),
+          signal,
+        )
+        state = check()
+        if (state.agent !== undefined || state.liveSession === undefined || state.isSubagent) {
+          return state
+        }
+      }
+      return check()
+    } finally {
+      if (typeof disposeCreated === 'function') {
+        try {
+          disposeCreated()
+        } catch {
+          // ignore listener dispose error
+        }
+      }
+    }
+  }
+
+  /** Attach to an already-live DSH Agent (Case C). */
+  async function attachLiveAgent(sessionId, liveAgent, params, route) {
+    const header = liveAgent.session?.header
+    if (header === undefined || header.origin === 'subagent' || header.parentSession !== undefined) {
+      throw invalidParams(`session is not loadable: ${sessionId}`)
+    }
+    if (!(await sameDirectory(header.cwd, params.cwd))) {
+      throw invalidParams(`session cwd does not match: ${params.cwd}`)
+    }
+    try {
+      return await IdeaAcpSession.attach(ctx, deps, {
+        agent: liveAgent,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers ?? [],
+        clientEnv,
+        maskConfig,
+        fallbackSelection: initialSelectionFor(route),
+        notify,
+      })
+    } catch (error) {
+      if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
+      throw error
+    }
+  }
 
   /** Shared helper for `session/load` and `session/resume`. */
   async function activatePersistedSession(params, signal, { replay }) {
     assertOpen()
     validateWorkspaceParams(params, invalidParams)
     const sessionId = brandString(params.sessionId)
+
+    // Serialize overlapping `session/load` / `session/resume` calls for the same sessionId
+    // across all connections of this bridge so IDEA rehydration races never throw
+    // `session is already active`.
+    while (activatingPromises.has(sessionId)) {
+      await awaitWithSignal(
+        activatingPromises.get(sessionId).catch(() => {}),
+        signal,
+      )
+      assertOpen()
+    }
 
     // Case A: Already active on THIS connection (IDEA frequently calls session/load when
     // switching tabs or clicking a live session in the sidebar without closing it first).
@@ -344,28 +483,34 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       }
     }
 
-    // Case B: Active on ANOTHER connection of this bridge (e.g. IDEA connection pool handoff).
-    // Gracefully release the previous connection's handle before resuming here.
-    const existingOther = bridgeRegistry.get(sessionId)
-    if (existingOther !== undefined && existingOther.sessions !== sessions) {
-      try {
-        existingOther.sessions.delete(sessionId)
-        bridgeRegistry.delete(sessionId)
-        await existingOther.record.close('handed off to new ACP connection')
-      } catch {
-        // continue to attempt resume
-      }
-    }
-
-    if (activating.has(sessionId)) {
-      throw invalidParams(`session is already active: ${sessionId}`)
-    }
-    const existingLiveAgent = ctx.agents.get(sessionId)
-    if (existingLiveAgent === undefined && ctx.sessions.get(sessionId) !== undefined) {
-      throw invalidParams(`session is already active: ${sessionId}`)
-    }
-    activating.add(sessionId)
+    const activationGate = Promise.withResolvers()
+    activatingPromises.set(sessionId, activationGate.promise)
     try {
+      // Case B: Active on ANOTHER connection of this bridge (e.g. IDEA connection pool handoff).
+      // Gracefully release the previous connection's handle before resuming/attaching here.
+      const existingOther = bridgeRegistry.get(sessionId)
+      if (existingOther !== undefined && existingOther.sessions !== sessions) {
+        try {
+          existingOther.sessions.delete(sessionId)
+          bridgeRegistry.delete(sessionId)
+          await existingOther.record.close('handed off to new ACP connection')
+        } catch {
+          // continue to attempt resume/attach
+        }
+      }
+
+      let existingLiveAgent = ctx.agents.get(sessionId)
+      if (existingLiveAgent === undefined && ctx.sessions.get(sessionId) !== undefined) {
+        const transition = await waitForSessionAgentTransition(sessionId, signal)
+        if (transition.isSubagent) {
+          throw invalidParams(`session is not loadable: ${sessionId}`)
+        }
+        existingLiveAgent = transition.agent
+        if (existingLiveAgent === undefined && transition.liveSession !== undefined) {
+          throw invalidParams(`session is already active: ${sessionId}`)
+        }
+      }
+
       const route = resolveDefaultRoute(ctx, config)
       let record
 
@@ -373,27 +518,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       // Attach IDEA as a non-owning view so the user can seamlessly hand off from
       // Desktop back to IDEA without `session is already active` errors.
       if (existingLiveAgent !== undefined) {
-        const header = existingLiveAgent.session?.header
-        if (header === undefined || header.origin === 'subagent' || header.parentSession !== undefined) {
-          throw invalidParams(`session is not loadable: ${sessionId}`)
-        }
-        if (!(await sameDirectory(header.cwd, params.cwd))) {
-          throw invalidParams(`session cwd does not match: ${params.cwd}`)
-        }
-        try {
-          record = await IdeaAcpSession.attach(ctx, deps, {
-            agent: existingLiveAgent,
-            cwd: params.cwd,
-            mcpServers: params.mcpServers ?? [],
-            clientEnv,
-            maskConfig,
-            fallbackSelection: initialSelectionFor(route),
-            notify,
-          })
-        } catch (error) {
-          if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
-          throw error
-        }
+        record = await attachLiveAgent(sessionId, existingLiveAgent, params, route)
       } else {
         const persisted = (await persistence.stat(sessionId, { signal }))?.header
         if (persisted === undefined || persisted.origin === 'subagent' || persisted.parentSession !== undefined) {
@@ -419,7 +544,15 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           })
         } catch (error) {
           if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
-          throw error
+          // Recover cleanly if Desktop concurrently resumed the same session while we were stating it.
+          const racedTransition = await waitForSessionAgentTransition(sessionId, signal, 1500).catch(() => ({
+            agent: ctx.agents.get(sessionId),
+          }))
+          if (racedTransition.agent !== undefined) {
+            record = await attachLiveAgent(sessionId, racedTransition.agent, params, route)
+          } else {
+            throw error
+          }
         }
       }
 
@@ -453,7 +586,10 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         throw error
       }
     } finally {
-      activating.delete(sessionId)
+      if (activatingPromises.get(sessionId) === activationGate.promise) {
+        activatingPromises.delete(sessionId)
+      }
+      activationGate.resolve()
     }
   }
 
@@ -777,13 +913,15 @@ export function apply(ctx, rawConfig = {}) {
 
   // 3. Desktop / Web profile: expose local loopback ACP bridge (127.0.0.1) without touching stdio.
   const bridgeRegistry = new Map()
+  const activatingPromises = new Map()
   const bridge = startDesktopAcpBridge({
     host: config.host,
     port: config.port,
     endpointPath: config.endpointPath,
     logger: ctx.logger,
     ndJsonStream,
-    onConnection: (stream, meta) => attachAcpConnection(ctx, deps, config, stream, { ...meta, bridgeRegistry }),
+    onConnection: (stream, meta) =>
+      attachAcpConnection(ctx, deps, config, stream, { ...meta, bridgeRegistry, activatingPromises }),
   })
   ctx.effect(() => bridge.close, 'acp-idea.desktop-bridge')
 }

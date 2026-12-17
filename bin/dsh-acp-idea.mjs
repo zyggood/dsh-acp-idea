@@ -26,8 +26,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { readEndpointFile, resolveEndpointFilePath } from '../lib/desktop-bridge.js'
-import { selectStandaloneRuntime } from '../lib/dsh-runtime.js'
+import { readEndpointFile, readShutdownFile, resolveEndpointFilePath } from '../lib/desktop-bridge.js'
+import {
+  DEFAULT_SHUTDOWN_GRACE_MS,
+  DEFAULT_UPDATE_WAIT_MS,
+  detectDesktopUpdateInProgress,
+  evaluateStandaloneFallbackPolicy,
+  selectStandaloneRuntime,
+} from '../lib/dsh-runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PKG_ROOT = resolve(__dirname, '..')
@@ -210,23 +216,68 @@ function tryConnectDesktopBridge(endpointPath, timeoutMs = 1500) {
 }
 
 /**
- * Retry connecting to the Desktop loopback bridge briefly when Desktop is restarting
- * (e.g. applying an update). Avoids delaying CLI-only users when no endpoint file exists.
+ * Buffer early stdin bytes while waiting for a Desktop bridge restart/update so
+ * IDEA's initial `initialize` frame is never lost, and detect early stdin EOF.
  */
-async function connectDesktopBridgeWithRetry(endpointPath, runtime) {
-  const first = await tryConnectDesktopBridge(endpointPath)
-  if (first) return first
+function createEarlyStdinCapture() {
+  const chunks = []
+  let ended = false
+  let onEndCallbacks = []
 
-  const resolvedEndpoint = resolveEndpointFilePath(endpointPath || undefined)
-  const shouldRetry = runtime === 'bridge' || existsSync(resolvedEndpoint)
-  if (!shouldRetry) return undefined
+  const onData = (chunk) => {
+    chunks.push(chunk)
+  }
+  const onEnd = () => {
+    if (ended) return
+    ended = true
+    for (const cb of onEndCallbacks.splice(0)) cb()
+  }
 
-  const maxAttempts = runtime === 'bridge' ? 20 : 6
-  const delayMs = runtime === 'bridge' ? 400 : 350
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    await new Promise((r) => setTimeout(r, delayMs))
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', onData)
+  process.stdin.on('end', onEnd)
+  process.stdin.on('close', onEnd)
+
+  return {
+    isEnded: () => ended,
+    onEnded: (cb) => {
+      if (ended) cb()
+      else onEndCallbacks.push(cb)
+    },
+    release() {
+      process.stdin.removeListener('data', onData)
+      process.stdin.removeListener('end', onEnd)
+      process.stdin.removeListener('close', onEnd)
+      onEndCallbacks = []
+      return { chunks: chunks.splice(0), ended }
+    },
+  }
+}
+
+function parsePositiveMs(raw, fallback) {
+  if (!raw) return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
+/**
+ * Poll for a live Desktop loopback bridge for up to `maxWaitMs`, stopping immediately
+ * if IDEA closes stdin or the bridge comes online.
+ */
+async function waitForDesktopBridge(endpointPath, maxWaitMs, earlyStdin, intervalMs = 500) {
+  const deadline = Date.now() + Math.max(0, maxWaitMs)
+  while (!earlyStdin.isEnded()) {
     const connected = await tryConnectDesktopBridge(endpointPath)
     if (connected) return connected
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await new Promise((resolveSleep) => {
+      const timer = setTimeout(resolveSleep, Math.min(intervalMs, remaining))
+      earlyStdin.onEnded(() => {
+        clearTimeout(timer)
+        resolveSleep()
+      })
+    })
   }
   return undefined
 }
@@ -260,7 +311,7 @@ function probeTcpReachable(host, port, timeoutMs = 800) {
 }
 
 /** Forward process stdio <-> authenticated Desktop bridge socket. */
-function runBridgeProxy({ socket, remainder }, trace, traceEnabled) {
+function runBridgeProxy({ socket, remainder }, trace, traceEnabled, earlyInput = { chunks: [], ended: false }) {
   let outBuf = remainder || ''
   const flushOut = () => {
     let nl
@@ -284,8 +335,7 @@ function runBridgeProxy({ socket, remainder }, trace, traceEnabled) {
   })
 
   let inBuf = ''
-  process.stdin.setEncoding('utf8')
-  process.stdin.on('data', (chunk) => {
+  const forwardStdinChunk = (chunk) => {
     if (traceEnabled) {
       inBuf += chunk
       let nl
@@ -298,10 +348,22 @@ function runBridgeProxy({ socket, remainder }, trace, traceEnabled) {
     if (!socket.destroyed && socket.writable) {
       socket.write(chunk)
     }
-  })
-  process.stdin.on('end', () => {
+  }
+
+  for (const buffered of earlyInput.chunks) {
+    forwardStdinChunk(buffered)
+  }
+
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', forwardStdinChunk)
+  const endSocketOnStdin = () => {
     if (!socket.destroyed) socket.end()
-  })
+  }
+  process.stdin.on('end', endSocketOnStdin)
+  process.stdin.on('close', endSocketOnStdin)
+  if (earlyInput.ended) {
+    endSocketOnStdin()
+  }
 
   const closeSocket = () => {
     if (!socket.destroyed) socket.end()
@@ -341,13 +403,35 @@ if (opts.help) {
 }
 
 const trace = createTracer(opts.traceLog)
+const earlyStdin = createEarlyStdinCapture()
+const shutdownGraceMs = parsePositiveMs(process.env.DSH_ACP_IDEA_BRIDGE_WAIT_MS, DEFAULT_SHUTDOWN_GRACE_MS)
 
 // 1. Try live DSH Desktop loopback bridge first in `auto` or `bridge` mode.
 if (opts.runtime === 'auto' || opts.runtime === 'bridge') {
-  const connected = await connectDesktopBridgeWithRetry(opts.endpointPath, opts.runtime)
+  let connected = await tryConnectDesktopBridge(opts.endpointPath)
+  const resolvedEndpoint = resolveEndpointFilePath(opts.endpointPath || undefined)
+
+  if (!connected && opts.runtime === 'bridge') {
+    const updateStatus = detectDesktopUpdateInProgress()
+    const shutdownInfo = readShutdownFile(opts.endpointPath || undefined)
+    const waitMs = updateStatus.updating
+      ? parsePositiveMs(process.env.DSH_ACP_IDEA_BRIDGE_WAIT_MS, DEFAULT_UPDATE_WAIT_MS)
+      : shutdownInfo
+        ? shutdownGraceMs
+        : parsePositiveMs(process.env.DSH_ACP_IDEA_BRIDGE_WAIT_MS, 10_000)
+    connected = await waitForDesktopBridge(opts.endpointPath, waitMs, earlyStdin)
+  } else if (!connected && opts.runtime === 'auto' && existsSync(resolvedEndpoint)) {
+    // Stale endpoint.json (e.g. Desktop crashed or is mid-restart): brief wait before policy check.
+    connected = await waitForDesktopBridge(opts.endpointPath, 2400, earlyStdin, 400)
+  }
+
+  if (earlyStdin.isEnded() && !connected) {
+    process.exit(0)
+  }
+
   if (connected) {
     trace('BRIDGE', `connected to live DSH Desktop PID ${connected.endpoint.pid} on ${connected.endpoint.host}:${connected.endpoint.port}`)
-    runBridgeProxy(connected, trace, Boolean(opts.traceLog))
+    runBridgeProxy(connected, trace, Boolean(opts.traceLog), earlyStdin.release())
     // Process stays alive on socket & stdin listeners.
   } else if (opts.runtime === 'bridge') {
     process.stderr.write(
@@ -355,15 +439,68 @@ if (opts.runtime === 'auto' || opts.runtime === 'bridge') {
     )
     process.exit(1)
   } else {
-    spawnStandaloneSubprocess()
+    await resolveAndSpawnStandalone()
   }
 } else {
-  spawnStandaloneSubprocess()
+  await resolveAndSpawnStandalone()
 }
 
-function spawnStandaloneSubprocess() {
-  const patchPath = writeLocalPatchFile(buildLocalPatchYaml(opts))
+async function resolveAndSpawnStandalone() {
   const selected = selectStandaloneRuntime({ runtime: opts.runtime })
+  const cliFallback = opts.runtime === 'auto' ? selectStandaloneRuntime({ runtime: 'cli' }) : undefined
+  const updateStatus = detectDesktopUpdateInProgress()
+  const shutdownInfo = readShutdownFile(opts.endpointPath || undefined)
+  const policy = evaluateStandaloneFallbackPolicy({
+    runtime: opts.runtime,
+    selected,
+    cliFallback,
+    updateStatus,
+    shutdownInfo,
+    shutdownGraceMs,
+  })
+
+  if (policy.action === 'wait-bridge') {
+    if (policy.reason === 'no-runtime') {
+      spawnStandaloneSubprocess(undefined, earlyStdin.release())
+      return
+    }
+    const waitMs = parsePositiveMs(process.env.DSH_ACP_IDEA_BRIDGE_WAIT_MS, policy.waitMs ?? shutdownGraceMs)
+    trace('BRIDGE-WAIT', `deferring standalone fallback (${policy.reason}) for up to ${waitMs}ms`)
+    const connected = await waitForDesktopBridge(opts.endpointPath, waitMs, earlyStdin)
+    if (earlyStdin.isEnded() && !connected) {
+      process.exit(0)
+    }
+    if (connected) {
+      trace('BRIDGE', `connected to live DSH Desktop PID ${connected.endpoint.pid} on ${connected.endpoint.host}:${connected.endpoint.port}`)
+      runBridgeProxy(connected, trace, Boolean(opts.traceLog), earlyStdin.release())
+      return
+    }
+
+    const postUpdateStatus = detectDesktopUpdateInProgress()
+    if (postUpdateStatus.updating) {
+      process.stderr.write(
+        `dsh-acp-idea: DeepSeek Harness Desktop update is ${postUpdateStatus.reason} (${postUpdateStatus.detail ?? 'pending'}); refusing to spawn DeepSeek Harness.exe so the installer is not blocked. Start or let DeepSeek Harness Desktop finish updating.\n`,
+      )
+      process.exit(1)
+    }
+
+    if (policy.allowFallbackAfterWait) {
+      const reselected = selectStandaloneRuntime({ runtime: opts.runtime })
+      spawnStandaloneSubprocess(reselected, earlyStdin.release())
+      return
+    }
+
+    process.stderr.write(
+      'dsh-acp-idea: DeepSeek Harness Desktop is not running. Start DeepSeek Harness Desktop to reconnect without locking its install directory (or install @deepseek-ai/dsh CLI / set DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK=1).\n',
+    )
+    process.exit(1)
+  }
+
+  spawnStandaloneSubprocess(policy.selected, earlyStdin.release())
+}
+
+function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: false }) {
+  const patchPath = writeLocalPatchFile(buildLocalPatchYaml(opts))
 
   if (!selected) {
     const msg =
@@ -402,9 +539,22 @@ function spawnStandaloneSubprocess() {
     env: spawnEnv,
   })
 
+  const terminateChildCleanly = (forceDelayMs = 2000) => {
+    if (!child.stdin.destroyed) child.stdin.end()
+    const killTimer = setTimeout(() => {
+      if (!child.killed && child.exitCode === null) {
+        try {
+          child.kill()
+        } catch {
+          // ignore kill error
+        }
+      }
+    }, forceDelayMs)
+    killTimer.unref?.()
+  }
+
   let inBuf = ''
-  process.stdin.setEncoding('utf8')
-  process.stdin.on('data', (chunk) => {
+  const forwardStdinToChild = (chunk) => {
     inBuf += chunk
     let nl
     while ((nl = inBuf.indexOf('\n')) !== -1) {
@@ -426,10 +576,22 @@ function spawnStandaloneSubprocess() {
     if (!child.stdin.destroyed && child.stdin.writable) {
       child.stdin.write(chunk)
     }
-  })
-  process.stdin.on('end', () => {
-    child.stdin.end()
-  })
+  }
+
+  for (const buffered of earlyInput.chunks) {
+    forwardStdinToChild(buffered)
+  }
+
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', forwardStdinToChild)
+  const endChildOnStdin = () => {
+    terminateChildCleanly(3000)
+  }
+  process.stdin.on('end', endChildOnStdin)
+  process.stdin.on('close', endChildOnStdin)
+  if (earlyInput.ended) {
+    endChildOnStdin()
+  }
 
   let outBuf = ''
   child.stdout.setEncoding('utf8')
@@ -460,13 +622,30 @@ function spawnStandaloneSubprocess() {
     }
   })
 
-  // When `auto` fell back during a Desktop upgrade/restart, watch for a freshly started
-  // Desktop bridge and cleanly recycle once idle so IDEA automatically re-attaches to
-  // Desktop (restoring full Desktop providers, plugins, and agent presets).
+  // Watch for either:
+  // 1. A DSH Desktop update/installer starting while we hold `DeepSeek Harness.exe` open
+  //    (release immediately so Windows NSIS MoveFileExW never fails with err 5/32), or
+  // 2. A freshly started Desktop bridge coming online in `auto` mode so IDEA reconnects.
   let bridgeWatchTimer
-  if (opts.runtime === 'auto') {
+  if (opts.runtime === 'auto' || selected.kind === 'desktop') {
     bridgeWatchTimer = setInterval(async () => {
-      if (recyclingToBridge || inflightPrompts.size > 0) return
+      if (recyclingToBridge) return
+
+      if (selected.kind === 'desktop') {
+        const upd = detectDesktopUpdateInProgress()
+        if (upd.updating && (upd.reason === 'directory-swap' || inflightPrompts.size === 0)) {
+          recyclingToBridge = true
+          clearInterval(bridgeWatchTimer)
+          trace('UPDATE-RELEASE', `detected DSH Desktop update (${upd.reason}); releasing DeepSeek Harness.exe`)
+          process.stderr.write(
+            `dsh-acp-idea: detected DeepSeek Harness Desktop update (${upd.reason}); exiting standalone fallback so the installer is not blocked.\n`,
+          )
+          terminateChildCleanly(1500)
+          return
+        }
+      }
+
+      if (opts.runtime !== 'auto' || inflightPrompts.size > 0) return
       const ep = readEndpointFile(opts.endpointPath || undefined)
       if (!ep?.startedAt) return
       const epStartedMs = Date.parse(ep.startedAt)
@@ -482,8 +661,8 @@ function spawnStandaloneSubprocess() {
       process.stderr.write(
         'dsh-acp-idea: live DSH Desktop bridge came online; exiting standalone fallback so IDE reconnects to Desktop.\n',
       )
-      child.stdin.end()
-    }, 10000)
+      terminateChildCleanly(2000)
+    }, 2000)
     bridgeWatchTimer.unref?.()
   }
 

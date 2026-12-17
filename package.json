@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-idea",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "description": "Native JetBrains IntelliJ IDEA Agent Client Protocol (ACP) bridge plugin for DeepSeek Harness (dsh): real-time streaming, native Diff/Locations, embeddedContext, session/load history replay, Plan/Permission Modes, Todo Plan, Slash Commands, and interactive permissions.",
   "license": "MIT",

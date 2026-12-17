@@ -15,11 +15,21 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
-import { startDesktopAcpBridge, readEndpointFile } from '../lib/desktop-bridge.js'
+import {
+  clearShutdownFile,
+  readEndpointFile,
+  readShutdownFile,
+  startDesktopAcpBridge,
+  writeShutdownFile,
+} from '../lib/desktop-bridge.js'
 import {
   MIN_NODE_MAJOR,
+  detectDesktopUpdateInProgress,
+  evaluateStandaloneFallbackPolicy,
+  parseInstallerVersion,
   parseNodeMajor,
   readDesktopDefaultModel,
+  readInstalledDesktopVersion,
   requireDshModuleSync,
   resolveNodeBinary,
   selectStandaloneRuntime,
@@ -1553,5 +1563,468 @@ describe('turn isolation & cross-end handoff (unit)', () => {
     session.settleAfterQuiescence(session.inflight)
     session.onExternalAgentDisposed()
     await assert.rejects(() => completion.promise, /disposed outside the bridge/)
+  })
+})
+
+describe('Desktop upgrade lock protection (shutdown marker, update detection, fallback policy)', () => {
+  it('writes shutdown.json and notifies sockets on bridge.close(), and clears shutdown.json on next start', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-shutdown-'))
+    const endpointPath = join(dir, 'endpoint.json')
+    const { ndJsonStream } = requireDshModuleSync('@agentclientprotocol/sdk')
+    let bridge1
+    let bridge2
+    try {
+      bridge1 = startDesktopAcpBridge({
+        endpointPath,
+        ndJsonStream,
+        onConnection: () => ({ closed: new Promise(() => {}), quiesce: async () => {} }),
+      })
+      const info1 = await bridge1.ready
+      assert.equal(readShutdownFile(endpointPath), undefined, 'no shutdown marker while bridge is running')
+
+      const sock = net.createConnection({ host: info1.host, port: info1.port })
+      const receivedLines = []
+      const ready = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      let buf = ''
+      sock.on('connect', () => {
+        sock.write(`${JSON.stringify({ type: 'dsh-acp-idea-auth', token: info1.token })}\n`)
+      })
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line) continue
+          receivedLines.push(line)
+          if (line.includes('dsh-acp-idea-ready')) ready.resolve()
+        }
+      })
+      sock.on('close', () => closed.resolve())
+
+      await ready.promise
+      await bridge1.close()
+      await closed.promise
+
+      const shutdownInfo = readShutdownFile(endpointPath)
+      assert.ok(shutdownInfo?.closedAt, 'shutdown.json written on clean close')
+      assert.equal(shutdownInfo.reason, 'desktop-shutdown')
+      assert.ok(
+        receivedLines.some((l) => l.includes('dsh-acp-idea-shutdown')),
+        'active socket notified of clean Desktop shutdown',
+      )
+
+      // Starting a fresh Desktop bridge clears the stale shutdown marker.
+      bridge2 = startDesktopAcpBridge({
+        endpointPath,
+        ndJsonStream,
+        onConnection: () => ({ closed: new Promise(() => {}), quiesce: async () => {} }),
+      })
+      await bridge2.ready
+      assert.equal(readShutdownFile(endpointPath), undefined, 'shutdown.json cleared when new bridge starts')
+    } finally {
+      await bridge1?.close?.()
+      await bridge2?.close?.()
+      clearShutdownFile(endpointPath)
+      writeShutdownFile(endpointPath, { reason: 'cleanup-check' })
+      clearShutdownFile(endpointPath)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('detects Windows NSIS directory-swap and pending-update without false positives once installed', () => {
+    assert.equal(parseInstallerVersion('deepseek-harness-0.3.0-rc.3-win-x64.exe'), '0.3.0-rc.3')
+    assert.equal(parseInstallerVersion('deepseek-harness-0.3.1-win-arm64.exe'), '0.3.1')
+    assert.equal(parseInstallerVersion('unrelated.exe'), undefined)
+
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-upd-'))
+    try {
+      const programsDir = join(root, 'Programs')
+      const desktopDir = join(programsDir, 'DeepSeek Harness')
+      const runtimeDir = join(desktopDir, 'resources', 'runtime', 'primary-runtime')
+      const updaterDir = join(root, '@deepseek-aidsh-desktop-updater')
+      const pendingDir = join(updaterDir, 'pending')
+      mkdirSync(runtimeDir, { recursive: true })
+      mkdirSync(pendingDir, { recursive: true })
+
+      writeFileSync(join(runtimeDir, 'runtime.json'), JSON.stringify({ desktopVersion: '0.3.0-rc.2' }), 'utf8')
+      assert.equal(readInstalledDesktopVersion(desktopDir, 'win32'), '0.3.0-rc.2')
+
+      // 1. No pending update yet -> updating: false
+      assert.deepEqual(
+        detectDesktopUpdateInProgress({ platform: 'win32', desktopDir, updaterDir }),
+        { updating: false },
+      )
+
+      // 2. Pending installer for 0.3.0-rc.3 while 0.3.0-rc.2 is installed -> pending-update
+      writeFileSync(
+        join(pendingDir, 'update-info.json'),
+        JSON.stringify({ fileName: 'deepseek-harness-0.3.0-rc.3-win-x64.exe' }),
+        'utf8',
+      )
+      writeFileSync(join(pendingDir, 'deepseek-harness-0.3.0-rc.3-win-x64.exe'), 'stub', 'utf8')
+      const pending = detectDesktopUpdateInProgress({ platform: 'win32', desktopDir, updaterDir })
+      assert.equal(pending.updating, true)
+      assert.equal(pending.reason, 'pending-update')
+      assert.equal(pending.installedVersion, '0.3.0-rc.2')
+      assert.equal(pending.pendingVersion, '0.3.0-rc.3')
+
+      // 3. Once installed version catches up to 0.3.0-rc.3 -> no false positive even if pending/ remains
+      writeFileSync(join(runtimeDir, 'runtime.json'), JSON.stringify({ desktopVersion: '0.3.0-rc.3' }), 'utf8')
+      assert.deepEqual(
+        detectDesktopUpdateInProgress({ platform: 'win32', desktopDir, updaterDir }),
+        { updating: false },
+      )
+
+      // 4. Active NSIS MoveFileExW backup dir -> directory-swap
+      const oldDir = join(programsDir, 'DeepSeek Harness.old-{874D895A-54C4-4FE8-9924-3B1D1FA2A644}')
+      mkdirSync(oldDir, { recursive: true })
+      const swap = detectDesktopUpdateInProgress({ platform: 'win32', desktopDir, updaterDir })
+      assert.equal(swap.updating, true)
+      assert.equal(swap.reason, 'directory-swap')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses locking DeepSeek Harness.exe during updates or after Windows Desktop close, preferring CLI when available', () => {
+    const desktopSelected = {
+      kind: 'desktop',
+      desktop: { executable: 'C:/Programs/DeepSeek Harness/DeepSeek Harness.exe', cliEntry: 'cli.js', dshPkgJson: 'pkg.json' },
+    }
+    const cliSelected = { kind: 'cli', dshBin: 'C:/npm/dsh/lib/bin.js', dshPkgJson: 'C:/npm/dsh/package.json' }
+    const now = Date.parse('2026-12-17T02:00:00.000Z')
+
+    // 1. Update in progress + no standalone CLI -> wait-bridge (never spawn DeepSeek Harness.exe)
+    const duringUpdateNoCli = evaluateStandaloneFallbackPolicy({
+      runtime: 'auto',
+      platform: 'win32',
+      env: {},
+      selected: desktopSelected,
+      cliFallback: undefined,
+      updateStatus: { updating: true, reason: 'pending-update', pendingVersion: '0.3.0-rc.3' },
+      nowMs: now,
+    })
+    assert.equal(duringUpdateNoCli.action, 'wait-bridge')
+    assert.equal(duringUpdateNoCli.allowFallbackAfterWait, false)
+
+    // 2. Update in progress + standalone npm CLI installed -> safely spawn CLI
+    const duringUpdateWithCli = evaluateStandaloneFallbackPolicy({
+      runtime: 'auto',
+      platform: 'win32',
+      env: {},
+      selected: desktopSelected,
+      cliFallback: cliSelected,
+      updateStatus: { updating: true, reason: 'pending-update', pendingVersion: '0.3.0-rc.3' },
+      nowMs: now,
+    })
+    assert.equal(duringUpdateWithCli.action, 'spawn')
+    assert.equal(duringUpdateWithCli.selected, cliSelected)
+
+    // 3. Recent Desktop shutdown (10s ago) -> wait-bridge for remaining grace window
+    const recentShutdown = evaluateStandaloneFallbackPolicy({
+      runtime: 'auto',
+      platform: 'win32',
+      env: {},
+      selected: desktopSelected,
+      shutdownInfo: { closedAt: '2026-12-17T01:59:50.000Z' },
+      nowMs: now,
+      shutdownGraceMs: 60_000,
+    })
+    assert.equal(recentShutdown.action, 'wait-bridge')
+    assert.equal(recentShutdown.reason, 'recent-desktop-shutdown')
+    assert.equal(recentShutdown.allowFallbackAfterWait, false)
+
+    // 4. Older Desktop shutdown on win32 (5m ago) -> avoid locking DeepSeek Harness.exe unless opted in
+    const olderWinShutdown = evaluateStandaloneFallbackPolicy({
+      runtime: 'auto',
+      platform: 'win32',
+      env: {},
+      selected: desktopSelected,
+      shutdownInfo: { closedAt: '2026-12-17T01:55:00.000Z' },
+      nowMs: now,
+      shutdownGraceMs: 60_000,
+    })
+    assert.equal(olderWinShutdown.action, 'wait-bridge')
+    assert.equal(olderWinShutdown.reason, 'win32-desktop-closed')
+    assert.equal(olderWinShutdown.allowFallbackAfterWait, false)
+
+    // 5. Explicit opt-in allows DeepSeek Harness.exe fallback when no update is running
+    const optIn = evaluateStandaloneFallbackPolicy({
+      runtime: 'auto',
+      platform: 'win32',
+      env: { DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK: '1' },
+      selected: desktopSelected,
+      shutdownInfo: { closedAt: '2026-12-17T01:55:00.000Z' },
+      nowMs: now,
+      shutdownGraceMs: 60_000,
+    })
+    assert.equal(optIn.action, 'spawn')
+    assert.equal(optIn.selected, desktopSelected)
+
+    // 6. Standalone npm CLI always spawns immediately
+    const directCli = evaluateStandaloneFallbackPolicy({
+      runtime: 'cli',
+      platform: 'win32',
+      env: {},
+      selected: cliSelected,
+      updateStatus: { updating: true, reason: 'directory-swap' },
+      nowMs: now,
+    })
+    assert.equal(directCli.action, 'spawn')
+    assert.equal(directCli.selected, cliSelected)
+  })
+})
+
+describe('session/load concurrency & transient Desktop handoff (no false session is already active)', () => {
+  it('waits for transient ctx.sessions -> ctx.agents transition and serializes concurrent session/load calls', async () => {
+    const { apply } = await import('../index.js')
+    const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
+    const { TransformStream } = await import('node:stream/web')
+
+    const c2s = new TransformStream()
+    const s2c = new TransformStream()
+    const serverStream = acpSdk.ndJsonStream(s2c.writable, c2s.readable)
+    const clientStream = acpSdk.ndJsonStream(c2s.writable, s2c.readable)
+
+    const cwd = resolve('/workspace/project')
+    const sessionId = '68727c00-c7b7-4917-a51d-2aac6d6ea088'
+    const fakeSession = {
+      id: sessionId,
+      seq: 0,
+      header: { id: sessionId, cwd },
+      snapshotEvents: () => [],
+      requestHeader: () => undefined,
+    }
+    const fakeAgent = {
+      id: sessionId,
+      status: 'idle',
+      session: fakeSession,
+      ctx: {},
+      model: {
+        current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+        select: () => {},
+      },
+      whenIdle: async () => {},
+    }
+
+    const eventHandlers = new Map()
+    let liveAgent = undefined
+    const liveSessions = new Map([[sessionId, fakeSession]])
+
+    const fakeCtx = {
+      agents: {
+        get: (id) => (id === sessionId ? liveAgent : undefined),
+        resume: async () => {
+          throw new Error('should attach instead of resume once Desktop publishes live agent')
+        },
+      },
+      sessions: {
+        get: (id) => liveSessions.get(id),
+        flush: async () => {},
+      },
+      sessionPersistence: {
+        stat: async () => ({ header: fakeSession.header }),
+        list: async () => [],
+      },
+      llm: {
+        listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+        listModels: async () => [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }],
+        resolveCallConfig: async () => ({
+          config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+          adapterDefaults: {},
+        }),
+        resolveModel: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+        resolveModelInfo: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+      },
+      logger: { warn() {}, info() {} },
+      get: () => undefined,
+      on: (event, fn) => {
+        if (!eventHandlers.has(event)) eventHandlers.set(event, new Set())
+        eventHandlers.get(event).add(fn)
+        return () => eventHandlers.get(event)?.delete(fn)
+      },
+      effect: () => {},
+    }
+
+    apply(fakeCtx, { stream: serverStream })
+    const clientConn = acpSdk
+      .client({ name: 'idea-concurrency-test' })
+      .onNotification(acpSdk.methods.client.session.update, () => {})
+      .connect(clientStream)
+
+    // Simulate Desktop publishing the live agent 80ms after IDEA sends TWO concurrent session/load calls
+    setTimeout(() => {
+      liveAgent = fakeAgent
+      for (const fn of eventHandlers.get('agent/created') ?? []) {
+        fn({ agent: fakeAgent })
+      }
+    }, 80)
+
+    const [res1, res2] = await Promise.all([
+      clientConn.agent.request(acpSdk.methods.agent.session.load, { sessionId, cwd, mcpServers: [] }),
+      clientConn.agent.request(acpSdk.methods.agent.session.load, { sessionId, cwd, mcpServers: [] }),
+    ])
+
+    assert.ok(Array.isArray(res1.configOptions))
+    assert.ok(Array.isArray(res2.configOptions))
+    await c2s.writable.close()
+  })
+
+  it('recovers from resume() racing with Desktop opening the same session by attaching cleanly', async () => {
+    const { apply } = await import('../index.js')
+    const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
+    const { TransformStream } = await import('node:stream/web')
+
+    const c2s = new TransformStream()
+    const s2c = new TransformStream()
+    const serverStream = acpSdk.ndJsonStream(s2c.writable, c2s.readable)
+    const clientStream = acpSdk.ndJsonStream(c2s.writable, s2c.readable)
+
+    const cwd = resolve('/workspace/project')
+    const sessionId = 'race-session-1'
+    const fakeSession = {
+      id: sessionId,
+      seq: 0,
+      header: { id: sessionId, cwd },
+      snapshotEvents: () => [],
+      requestHeader: () => undefined,
+    }
+    const fakeAgent = {
+      id: sessionId,
+      status: 'idle',
+      session: fakeSession,
+      ctx: {},
+      model: {
+        current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+        select: () => {},
+      },
+      whenIdle: async () => {},
+    }
+
+    let liveAgent = undefined
+    const fakeCtx = {
+      agents: {
+        get: (id) => (id === sessionId ? liveAgent : undefined),
+        resume: async () => {
+          // Simulate Desktop claiming the session right before resume() acquires the handle.
+          liveAgent = fakeAgent
+          const err = new Error('session already owned by Desktop')
+          err.name = 'SessionAlreadyOwnedError'
+          throw err
+        },
+      },
+      sessions: {
+        get: (id) => (id === sessionId && liveAgent ? fakeSession : undefined),
+        flush: async () => {},
+      },
+      sessionPersistence: {
+        stat: async () => ({ header: fakeSession.header }),
+        list: async () => [],
+      },
+      llm: {
+        listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+        listModels: async () => [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }],
+        resolveCallConfig: async () => ({
+          config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+          adapterDefaults: {},
+        }),
+        resolveModel: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+        resolveModelInfo: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+      },
+      logger: { warn() {}, info() {} },
+      get: () => undefined,
+      on: () => () => {},
+      effect: () => {},
+    }
+
+    apply(fakeCtx, { stream: serverStream })
+    const clientConn = acpSdk
+      .client({ name: 'idea-resume-race-test' })
+      .onNotification(acpSdk.methods.client.session.update, () => {})
+      .connect(clientStream)
+
+    const res = await clientConn.agent.request(acpSdk.methods.agent.session.load, {
+      sessionId,
+      cwd,
+      mcpServers: [],
+    })
+    assert.ok(Array.isArray(res.configOptions))
+    await c2s.writable.close()
+  })
+})
+
+describe('approval & user-questions waterfall priority (IDEA before Desktop UI)', () => {
+  it('supports multiple sequential single-select questions in canBridgeUserQuestion/buildQuestionPermissionRequest', () => {
+    const req = {
+      wait: { callId: 'call_multi_1' },
+      questions: [
+        {
+          id: 'scope',
+          header: 'Scope',
+          question: 'Pick scope?',
+          options: [
+            { label: 'Current org', description: 'Restrict to own org' },
+            { label: 'Region', description: 'Whole region' },
+          ],
+        },
+        {
+          id: 'push',
+          header: 'Push',
+          question: 'Push now?',
+          options: [
+            { label: 'Yes' },
+            { label: 'No' },
+          ],
+        },
+      ],
+    }
+    assert.equal(canBridgeUserQuestion(req), true)
+    const first = buildQuestionPermissionRequest('s1', req, 0)
+    const second = buildQuestionPermissionRequest('s1', req, 1)
+    assert.equal(first.params.toolCall.title, '[1/2] Scope')
+    assert.equal(second.params.toolCall.title, '[2/2] Push')
+    assert.notEqual(first.params.toolCall.toolCallId, second.params.toolCall.toolCallId)
+    assert.equal(first.labelByOptionId.get('opt-0'), 'Current org')
+    assert.equal(second.labelByOptionId.get('opt-1'), 'No')
+
+    // Multi-select still returns false (not representable in single-pick ACP permission dialog)
+    assert.equal(
+      canBridgeUserQuestion({
+        questions: [{ id: 'm', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }],
+      }),
+      false,
+    )
+  })
+
+  it('registers approval/request and user-questions/request with { prepend: true }', async () => {
+    const { apply } = await import('../index.js')
+    const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
+    const { TransformStream } = await import('node:stream/web')
+
+    const c2s = new TransformStream()
+    const s2c = new TransformStream()
+    const recordedOnCalls = []
+    const fakeCtx = {
+      agents: { get: () => undefined },
+      sessions: { get: () => undefined },
+      sessionPersistence: { stat: async () => undefined, list: async () => [] },
+      llm: { listProviders: () => [], listModels: async () => [] },
+      logger: { warn() {}, info() {} },
+      get: () => undefined,
+      on: (event, _fn, opts) => {
+        recordedOnCalls.push({ event, opts })
+        return () => {}
+      },
+      effect: () => {},
+    }
+
+    apply(fakeCtx, { stream: acpSdk.ndJsonStream(s2c.writable, c2s.readable) })
+    const approvalReg = recordedOnCalls.find((c) => c.event === 'approval/request')
+    const questionReg = recordedOnCalls.find((c) => c.event === 'user-questions/request')
+    assert.equal(approvalReg?.opts?.prepend, true, 'approval/request must prepend before Desktop UI')
+    assert.equal(questionReg?.opts?.prepend, true, 'user-questions/request must prepend before Desktop UI')
+    await c2s.writable.close()
   })
 })

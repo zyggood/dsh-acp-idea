@@ -257,6 +257,23 @@ try {
     },
   })
 
+  // Register DSH Desktop waterfall handlers BEFORE mounting `dsh-acp-idea`, matching
+  // real Desktop boot order where `@deepseek-ai/dsh-api-remotes` loads before plugins and
+  // long before IDEA TCP connections attach. `dsh-acp-idea` must prepend its handlers so
+  // IDEA-owned turns prompt in IDEA while Desktop-owned turns still fall through via `next()`.
+  const desktopApprovals = []
+  ctx.on('approval/request', (request) => {
+    desktopApprovals.push(request)
+    return Promise.resolve('allowed-once')
+  })
+  const desktopQuestions = []
+  ctx.on('user-questions/request', (request) => {
+    desktopQuestions.push(request)
+    return Promise.resolve({
+      answers: request.questions.map((q) => ({ id: q.id, selected: [q.options[0].label] })),
+    })
+  })
+
   // Mount dsh-acp-idea plugin on our in-memory stream!
   ctx.plugin(
     { name: acpIdeaPlugin.name, inject: acpIdeaPlugin.inject, apply: acpIdeaPlugin.apply },
@@ -264,14 +281,6 @@ try {
   )
 
   await new Promise((r) => setTimeout(r, 150))
-
-  // Register a DSH Desktop fallback approval handler AFTER dsh-acp-idea so it receives
-  // approvals whenever dsh-acp-idea correctly calls `next()` for non-IDEA turns.
-  const desktopApprovals = []
-  ctx.on('approval/request', (request) => {
-    desktopApprovals.push(request)
-    return Promise.resolve('allowed-once')
-  })
 
   // Connect a real ACP Client acting as IntelliJ IDEA
   const receivedUpdates = []
@@ -469,9 +478,10 @@ try {
   assert.equal(planUpdate.update.entries[0].content, 'Edit Main.java')
   assert.equal(planUpdate.update.entries[0].status, 'in_progress')
 
-  // Verify allow_always prevented second permission prompt!
+  // Verify allow_always prevented second permission prompt, and Desktop UI was NOT prompted!
   assert.equal(permissionRequests.length, 1, 'second demo_edit reused allow_always session memory')
   assert.equal(permissionRequests[0].options.length, 4, 'approval exposed all 4 permission options')
+  assert.equal(desktopApprovals.length, 0, 'IDEA-owned approval must prepend before Desktop UI handler')
   console.log('ok 4 - streaming, embeddedContext, Diff/Locations, Plan, and allow_always verified')
 
   // 5. Mode switch -> Plan Mode + exit_plan_mode approval
@@ -507,6 +517,7 @@ try {
   })
   assert.equal(permissionRequests.length, 1, 'exit_plan_mode prompted client via session/request_permission')
   assert.equal(permissionRequests[0].toolCall.title, 'Review implementation plan')
+  assert.equal(desktopQuestions.length, 0, 'IDEA-owned user-question must prepend before Desktop UI handler')
   assert.ok(
     receivedUpdates.some((u) => u.update.sessionUpdate === 'current_mode_update' && u.update.currentModeId !== 'plan'),
     'exiting plan mode automatically synced current_mode_update back out of plan',

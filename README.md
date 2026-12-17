@@ -6,7 +6,7 @@ A **DeepSeek Harness (`dsh`)** Agent Client Protocol (ACP v1) plugin built speci
 
 While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` exposes the full interactive ACP v1 surface and supports **bridging directly into a live DSH Desktop instance** (with automatic fallback to standalone `dsh --profile acp`):
 
-- **Live Desktop Loopback Bridge (< 50ms handshake)**: Non-invasively serves loopback (`127.0.0.1`) token-authenticated ACP inside DSH Desktop without touching Desktop's system prompt or stdio — letting IDEA inherit all Desktop providers, models, plugins, presets, and sessions.
+- **Live Desktop Loopback Bridge (< 50ms handshake) & Upgrade-Safe Fallback**: Non-invasively serves loopback (`127.0.0.1`) token-authenticated ACP inside DSH Desktop without touching Desktop's system prompt or stdio — letting IDEA inherit all Desktop providers, models, plugins, presets, and sessions. Detects Desktop shutdown/NSIS updates (`shutdown.json`, pending installer version, `DeepSeek Harness.old-*`) and buffers `stdin` while waiting for Desktop to return instead of locking `DeepSeek Harness.exe` during Windows upgrades (set `DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK=1` or `--runtime desktop` to explicitly allow headless `.exe` fallback).
 - **Token-by-token streaming** (`agent/assistant-stream` -> `agent_thought_chunk` / `agent_message_chunk`, deduplicated against committed `assistant/message`)
 - **Native IDEA Diffs & Locations** (bridges DSH `ToolDefinition.presentCall` / `presentResult` into ACP `kind`, `title`, absolute `locations`, and `{ type: "diff", path, oldText, newText }`)
 - **Embedded Context (`embeddedContext: true`)** for IDEA editor selections, open buffers (`resource`), `resource_link`, and raster images
@@ -15,7 +15,7 @@ While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` ex
 - **Modes (`session/set_mode` + `current_mode_update`)** backed by DSH `permissionPresets` + `planMode`
 - **Model & Reasoning Effort (`configOptions`)** over DSH `ctx.llm` (dual-compatible with DSH `0.2.x` and `0.3.0-rc.1+`)
 - **Live Plan (`todo/write` -> ACP `plan`)** & **Slash Commands (`available_commands_update` + direct execution)**
-- **Interactive Permissions & Plan Review** (`allow_once`, `allow_always`, `reject_once`, `reject_always` + `exit_plan_mode` review via `user-questions/request`)
+- **Interactive Permissions, User Questions & Plan Review**: Prepends `approval/request` (`allow_once`, `allow_always`, `reject_once`, `reject_always`) and `user-questions/request` (`exit_plan_mode` plan review + single-question and sequential multi-question single-select `ask_user_question`) ahead of Desktop UI for IDEA-owned turns while passing Desktop turns through via `next()`. *Note: because ACP's `session/request_permission` only supports single-option selection, `multiSelect: true` questions fall back to DSH Desktop UI via `next()`.*
 - **IDEA Built-in MCP (`jetbrains_air_ide`) Resilience**: forwards IDEA-injected `AIR_*`/`IJ_*` env & `PATH` through the bridge and mounts MCP servers fail-soft
 
 ## Quick Setup for IntelliJ IDEA

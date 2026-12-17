@@ -10,7 +10,7 @@
 
 - **Desktop 活进程环回桥接（推荐，握手 < 50ms）**：
   - 安装到 **DSH Desktop** 后，插件会自动开启仅限本机 `127.0.0.1` + 256-bit 随机 Token 鉴权的 NDJSON-RPC 桥接（`$DSH_HOME/acp-idea/endpoint.json`），**不改 Desktop 的系统提示词、不占用 stdout**。
-  - IDEA 侧启动器（默认 `--runtime auto`）自动秒连活进程，直接复用你在 Desktop 中配置的**全部 Provider/模型、已安装插件、权限预设与会话**；Desktop 未启动时自动回退到独立 `dsh --profile acp`。
+  - IDEA 侧启动器（默认 `--runtime auto`）自动秒连活进程，直接复用你在 Desktop 中配置的**全部 Provider/模型、已安装插件、权限预设与会话**；Desktop 退出升级/重启时自动缓冲 `stdin` 并等待 Desktop 恢复（写入 `shutdown.json` 标记 + 检测 Windows NSIS 更新/目录替换），绝不拉起 `DeepSeek Harness.exe` 锁盘阻碍升级；若本机安装了独立 `@deepseek-ai/dsh` CLI 可安全回退，Windows 下 Desktop 关闭后若需显式允许回退拉起 `DeepSeek Harness.exe` 可设置 `DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK=1` 或 `--runtime desktop`。
 - **逐 Token 实时流式输出**：监听 DSH `agent/assistant-stream`，实时推送 `agent_thought_chunk`（思考过程）与 `agent_message_chunk`，并与已提交的 `assistant/message` 精确去重。
 - **原生 Diff 审阅与文件行号跳转**：直接复用 DSH 工具的 `presentCall` / `presentResult` 呈现层，输出语义 `kind`（`read` / `edit` / `search` / `execute` / `fetch` 等）、绝对路径 `locations`（点击直达文件与行号）以及结构化 `{ type: "diff", path, oldText, newText }`，触发 IDEA 原生 Diff 视图。
 - **IDEA 选区与 `@文件` 嵌入上下文（`embeddedContext: true`）**：完整支持 `resource`（文本文件/代码选区/图片 blob）、`resource_link` 与内联图片。
@@ -22,9 +22,10 @@
   - 将 DSH `permissionPresets` + `planMode` 映射为 IDEA 模式切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`），双向同步 `current_mode_update`；
   - 通过 `configOptions` 实时切换 Provider/Model 与 `reasoning_effort`。
 - **Plan 任务清单 & 斜杠命令**：将 DSH `todo_write` 实时映射为 ACP `plan`；通过 `available_commands_update` 暴露 DSH 全部斜杠命令（如 `/compact`、`/plan`、`/goal` 以及 Desktop 插件命令与 `/preset`），在 IDEA 中直接本地执行。
-- **增强型权限交互与规划评审**：
+- **增强型权限交互与用户提问 / 规划评审**：
+  - `approval/request` 与 `user-questions/request` 均以 `{ prepend: true }` 优先挂载在 DSH Desktop 远端钩子之前：IDEA 发起的轮次（含其派生的子 Agent）直接在 IDEA 弹出原生审批/选择框，Desktop 发起的轮次自动 `next()` 交回 Desktop UI，互不串台；
   - `approval/request` 携带工具详情/路径/Diff 预览，提供 4 档选项：`Allow once`、`Always allow (session)`、`Reject`、`Always reject (session)`；
-  - `user-questions/request`（含 `exit_plan_mode` 规划审批与单选提问）自动桥接到 IDEA 原生审批弹窗。
+  - `user-questions/request` 支持 `exit_plan_mode` 规划审批及单题/多题连续单选提问（`ask_user_question`）；**说明：由于 ACP 协议的 `session/request_permission` 本身只支持单选点选，若是 `multiSelect: true`（多选）的问题仍会通过 `next()` 回退到 DSH Desktop UI**。
 - **JetBrains IDEA 内置 MCP（`jetbrains_air_ide`）原生兼容**：
   - 启动器自动采集并透传 IDEA 注入的 `AIR_*` / `IJ_*` / `JB_*` 环境变量与 `PATH`，使 Desktop 托管的 `jetbrains_air_ide` MCP 正常握手；
   - 采用 fail-soft 挂载策略，单个 MCP 异常绝不阻塞 IDEA 打开会话。
