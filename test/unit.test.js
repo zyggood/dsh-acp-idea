@@ -1778,6 +1778,15 @@ describe('Desktop upgrade lock protection (shutdown marker, update detection, fa
 })
 
 describe('session/load concurrency & transient Desktop handoff (no false session is already active)', () => {
+  const makeTestDeps = (acpSdk) => ({
+    acp: acpSdk,
+    brand: { brandString: (v) => v },
+    llm: { errorChain: (e) => (e instanceof Error ? e.message : String(e)) },
+    agent: { installModelSelection: () => {} },
+    attachment: { isImageAdmissionError: () => false },
+    mcpClient: { Config: (c) => c },
+  })
+
   it('waits for transient ctx.sessions -> ctx.agents transition and serializes concurrent session/load calls', async () => {
     const { apply } = await import('../index.js')
     const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
@@ -1848,7 +1857,7 @@ describe('session/load concurrency & transient Desktop handoff (no false session
       effect: () => {},
     }
 
-    apply(fakeCtx, { stream: serverStream })
+    apply(fakeCtx, { stream: serverStream, deps: makeTestDeps(acpSdk) })
     const clientConn = acpSdk
       .client({ name: 'idea-concurrency-test' })
       .onNotification(acpSdk.methods.client.session.update, () => {})
@@ -1939,7 +1948,7 @@ describe('session/load concurrency & transient Desktop handoff (no false session
       effect: () => {},
     }
 
-    apply(fakeCtx, { stream: serverStream })
+    apply(fakeCtx, { stream: serverStream, deps: makeTestDeps(acpSdk) })
     const clientConn = acpSdk
       .client({ name: 'idea-resume-race-test' })
       .onNotification(acpSdk.methods.client.session.update, () => {})
@@ -2020,7 +2029,17 @@ describe('approval & user-questions waterfall priority (IDEA before Desktop UI)'
       effect: () => {},
     }
 
-    apply(fakeCtx, { stream: acpSdk.ndJsonStream(s2c.writable, c2s.readable) })
+    apply(fakeCtx, {
+      stream: acpSdk.ndJsonStream(s2c.writable, c2s.readable),
+      deps: {
+        acp: acpSdk,
+        brand: { brandString: (v) => v },
+        llm: { errorChain: (e) => String(e) },
+        agent: { installModelSelection: () => {} },
+        attachment: { isImageAdmissionError: () => false },
+        mcpClient: { Config: (c) => c },
+      },
+    })
     const approvalReg = recordedOnCalls.find((c) => c.event === 'approval/request')
     const questionReg = recordedOnCalls.find((c) => c.event === 'user-questions/request')
     assert.equal(approvalReg?.opts?.prepend, true, 'approval/request must prepend before Desktop UI')

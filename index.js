@@ -889,7 +889,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
  */
 export function apply(ctx, rawConfig = {}) {
   const config = rawConfig ?? {}
-  const deps = loadDshDepsSync()
+  const deps = config.deps ?? loadDshDepsSync()
   const { ndJsonStream } = deps.acp
 
   // 1. Explicit test stream
