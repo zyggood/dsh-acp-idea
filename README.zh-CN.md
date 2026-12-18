@@ -14,6 +14,7 @@
 - **逐 Token 实时流式输出**：监听 DSH `agent/assistant-stream`，实时推送 `agent_thought_chunk`（思考过程）与 `agent_message_chunk`，并与已提交的 `assistant/message` 精确去重。
 - **原生 Diff 审阅与文件行号跳转**：直接复用 DSH 工具的 `presentCall` / `presentResult` 呈现层，输出语义 `kind`（`read` / `edit` / `search` / `execute` / `fetch` 等）、绝对路径 `locations`（点击直达文件与行号）以及结构化 `{ type: "diff", path, oldText, newText }`，触发 IDEA 原生 Diff 视图。
 - **IDEA 选区与 `@文件` 嵌入上下文（`embeddedContext: true`）**：完整支持 `resource`（文本文件/代码选区/图片 blob）、`resource_link` 与内联图片。
+- **回答里的本机图片可直接显示**：Markdown 图片指向本地文件（`![截图](<C:\tmp\a.png>)`）时，实时流与 `session/load` 回放都会投影成 `file:` URL，因为 IDEA 的 Swing 渲染器无法加载裸 Windows 路径；DSH Desktop 端仍使用它自己的投影。
 - **干净的会话生命周期与工作区归组**：
   - 完整支持 `session/list`（带标题 `title` 与 `updatedAt`，自动过滤 0 消息空白会话）、`session/load`（历史回放 + 支持活跃会话无缝复用/跨连接接管）、`session/resume`、`session/close` 及实时 `session_info_update`。
   - IDEA 预创建的空白会话不会提前落盘，关闭自动清理，不再污染 Desktop 的「未分组」列表；实际发消息后若项目路径已注册为 Desktop 工作区，会自动归组到对应工作区下。

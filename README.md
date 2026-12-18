@@ -10,6 +10,7 @@ While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` ex
 - **Token-by-token streaming** (`agent/assistant-stream` -> `agent_thought_chunk` / `agent_message_chunk`, deduplicated against committed `assistant/message`)
 - **Native IDEA Diffs & Locations** (bridges DSH `ToolDefinition.presentCall` / `presentResult` into ACP `kind`, `title`, absolute `locations`, and `{ type: "diff", path, oldText, newText }`)
 - **Embedded Context (`embeddedContext: true`)** for IDEA editor selections, open buffers (`resource`), `resource_link`, and raster images
+- **Inline local images in answers**: Markdown image links that point at local files (`![shot](<C:\tmp\a.png>)`) are projected onto `file:` URLs for the live stream and `session/load` replay, because IDEA's Swing renderer cannot load a bare Windows path — DSH Desktop keeps its own projection
 - **Clean Session Lifecycle & Workspace Grouping**: suppresses blank speculative sessions from disk & `session/list`, handles active `session/load` tab reuse/handoffs cleanly, replays full history, and auto-attaches real sessions to matching Desktop Workspaces
 - **DSH Agent Presets**: mounts configured/default presets and allows switching via `agent_preset` configOption or `/preset` before the first turn (automatically hidden/locked once a turn starts)
 - **Modes (`session/set_mode` + `current_mode_update`)** backed by DSH `permissionPresets` + `planMode`
