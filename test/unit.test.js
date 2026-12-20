@@ -2521,3 +2521,98 @@ describe('local image links (IDEA Markdown projection)', () => {
     )
   })
 })
+
+describe('ACP SDK compatibility (AgentSideConnection fallback)', () => {
+  const mockRequestError = {
+    invalidParams: (_d, msg) => new Error(msg),
+    internalError: (_d, msg) => new Error(msg),
+  }
+
+  it('falls back to AgentSideConnection when @agentclientprotocol/sdk does not export agent()', async () => {
+    const { apply } = await import('../index.js')
+    const { ReadableStream, WritableStream } = globalThis
+    const noopStream = {
+      readable: new ReadableStream({ start() {} }),
+      writable: new WritableStream({ write() {} }),
+    }
+
+    let capturedHandler
+    const sentUpdates = []
+    const permissionCalls = []
+    class FakeAgentSideConnection {
+      constructor(toAgent, stream) {
+        assert.equal(stream, noopStream)
+        capturedHandler = toAgent(this)
+        this.closed = new Promise(() => {})
+      }
+      async sessionUpdate(params) {
+        sentUpdates.push(params)
+      }
+      async requestPermission(params) {
+        permissionCalls.push(params)
+        return { outcome: { outcome: 'selected', optionId: 'allow_once' } }
+      }
+    }
+
+    const listeners = new Map()
+    const fakeCtx = {
+      logger: { info() {}, warn() {} },
+      llm: { listModels: async () => [] },
+      on(event, handler) {
+        listeners.set(event, handler)
+        return () => listeners.delete(event)
+      },
+      effect() {},
+    }
+
+    const legacyDeps = {
+      acp: {
+        PROTOCOL_VERSION: 1,
+        RequestError: mockRequestError,
+        ndJsonStream: () => noopStream,
+        AgentSideConnection: FakeAgentSideConnection,
+        // Deliberately omit `agent` and `methods` to simulate @agentclientprotocol/sdk 0.x
+      },
+      brand: { brandString: (s) => s },
+      llm: { errorChain: (e) => String(e) },
+      agent: {},
+      attachment: { isImageAdmissionError: () => false },
+      mcpClient: {},
+      schemastery: {},
+    }
+
+    apply(fakeCtx, { stream: noopStream, deps: legacyDeps })
+    assert.ok(capturedHandler, 'AgentSideConnection factory should be invoked')
+    assert.equal(typeof capturedHandler.initialize, 'function')
+    assert.equal(typeof capturedHandler.newSession, 'function')
+    assert.equal(typeof capturedHandler.unstable_resumeSession, 'function')
+    assert.equal(typeof capturedHandler.unstable_closeSession, 'function')
+
+    const initRes = await capturedHandler.initialize({ protocolVersion: 1 })
+    assert.equal(initRes.protocolVersion, 1)
+    assert.equal(initRes.agentInfo.name, 'deepseek-harness-idea')
+  })
+
+  it('throws a clear diagnostic error when neither agent() nor AgentSideConnection is exported', async () => {
+    const { apply } = await import('../index.js')
+    const fakeCtx = {
+      logger: { info() {}, warn() {} },
+      on() {
+        return () => {}
+      },
+      effect() {},
+    }
+    assert.throws(
+      () =>
+        apply(fakeCtx, {
+          stream: {},
+          deps: {
+            acp: { PROTOCOL_VERSION: 1, RequestError: mockRequestError, ndJsonStream: () => ({}) },
+            brand: { brandString: (s) => s },
+            llm: { errorChain: (e) => String(e) },
+          },
+        }),
+      /incompatible @agentclientprotocol\/sdk/,
+    )
+  })
+})

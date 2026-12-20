@@ -21,27 +21,49 @@ While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` ex
 
 ## Quick Setup for IntelliJ IDEA
 
-### 1. Install `dsh-acp-idea` into DeepSeek Harness Desktop (recommended)
+### 1. Install `dsh-acp-idea` (choose one)
 
-Install `dsh-acp-idea` from npm in **DSH Desktop -> Plugins** or via CLI:
+#### Option A: Install into DeepSeek Harness Desktop (recommended)
+
+Install `dsh-acp-idea` (or `github:zyggood/dsh-acp-idea`) from **DSH Desktop -> Plugins** in the Desktop UI.
+
+> Note: DSH CLI (`dsh plugin`) intentionally forbids `--profile desktop` because the `desktop` profile is managed exclusively by the Electron Desktop app.
+
+#### Option B: Install into another profile (`web` / `acp`) via CLI
+
+Both `web` and `acp` are built-in DSH profile templates and are automatically initialized on first use (no manual creation needed):
 
 ```bash
-dsh plugin --profile desktop add dsh-acp-idea
+# Install into the `web` profile (serves the loopback bridge when running `dsh web`)
+dsh plugin --profile web add dsh-acp-idea
+
+# Or install into the `acp` profile (standalone CLI stdio mode)
+dsh plugin --profile acp add dsh-acp-idea
+# GitHub fallback:
+dsh plugin --profile acp add github:zyggood/dsh-acp-idea
 ```
 
-*(GitHub fallback: `dsh plugin --profile desktop add github:zyggood/dsh-acp-idea`.)*
+> Or install the launcher globally for standalone CLI mode: `npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`.
 
 ### 2. Configure `~/.jetbrains/acp.json` (backs up any existing file automatically)
 
 ```bash
-# Preview generated ~/.jetbrains/acp.json
+# Desktop install: preview generated ~/.jetbrains/acp.json
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
 # Apply (default --runtime auto connects to running Desktop or falls back to CLI)
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
+
+# If installed in another profile (e.g. `web` or `acp`), replace `desktop` in the path:
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
 ```
 
-> Standalone CLI mode (without Desktop): install globally with `npm install -g dsh-acp-idea` and run `dsh-acp-idea-setup --runtime cli`.
+## Compatibility
+
+- **JetBrains IntelliJ IDEA (and JetBrains IDEs)**: **2025.3+** with JetBrains AI Assistant / AI Chat enabled (`~/.jetbrains/acp.json` ACP support); **2026.3+** additionally supports configurable `jetbrains_air_ide` MCP tool layouts (router-only / direct / hybrid — all handled automatically).
+- **Node.js**: `>= 22.0.0`.
+- **DeepSeek Harness (`dsh`)**: `0.2.x` (e.g. `0.2.1-rc.3`) and `0.3.0-rc.1+` (verified through `0.3.0-rc.4`).
+- **`@agentclientprotocol/sdk`**: `1.4.0` (`agent()` router API), with automatic fallback to `AgentSideConnection` for older SDK builds.
 
 ## Tests
 

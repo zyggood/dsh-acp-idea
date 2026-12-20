@@ -43,7 +43,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.7'
+const AGENT_VERSION = '0.1.8'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -208,7 +208,7 @@ function resolveConfigString(value) {
  * the host DSH services (`agents`, `llm`, `sessions`, `commands`, `planMode`, etc.).
  */
 function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
-  const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, methods } = deps.acp
+  const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, AgentSideConnection, methods } = deps.acp
   const { brandString } = deps.brand
   const { errorChain } = deps.llm
   const clientEnv = bridgeMeta.clientEnv ?? {}
@@ -264,9 +264,12 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     return record
   }
 
+  let sendSessionUpdate
+  let requestClientPermission
+
   const notify = async (notification) => {
     try {
-      await conn.notify(methods.client.session.update, notification)
+      await sendSessionUpdate(notification)
     } catch (error) {
       logger?.warn?.(`acp-idea: session/update failed: ${String(error)}`)
     }
@@ -352,8 +355,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       return record.drainUpdates().then(() => {
         const callRecord = record.getCallRecord(request.callId)
         const params = buildApprovalPermissionRequest(record.agent.session.id, request, callRecord)
-        return conn
-          .request(methods.client.session.requestPermission, params, { signal: request.signal })
+        return requestClientPermission(params, request.signal)
           .then(({ outcome }) => record.permissionMemory.applyOutcome(request.toolName, outcome))
           .catch(() => 'cancelled')
       })
@@ -378,9 +380,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
             request,
             i,
           )
-          const { outcome } = await conn.request(methods.client.session.requestPermission, params, {
-            signal: request.signal,
-          })
+          const { outcome } = await requestClientPermission(params, request.signal)
           if (!outcome || outcome.outcome === 'cancelled') {
             throw new Error('user question cancelled')
           }
@@ -863,23 +863,53 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     },
   }
 
-  const router = createAgentRouter({ name: AGENT_NAME })
-    .onRequest(methods.agent.initialize, ({ params }) => implementation.initialize(params))
-    .onRequest(methods.agent.authenticate, ({ params }) => implementation.authenticate(params))
-    .onRequest(methods.agent.session.new, ({ params, signal }) => implementation.newSession(params, signal))
-    .onRequest(methods.agent.session.load, ({ params, signal }) => implementation.loadSession(params, signal))
-    .onRequest(methods.agent.session.list, ({ params, signal }) => implementation.listSessions(params, signal))
-    .onRequest(methods.agent.session.resume, ({ params, signal }) => implementation.resumeSession(params, signal))
-    .onRequest(methods.agent.session.close, ({ params }) => implementation.closeSession(params))
-    .onRequest(methods.agent.session.setMode, ({ params }) => implementation.setSessionMode(params))
-    .onRequest(methods.agent.session.setConfigOption, ({ params, signal }) =>
-      implementation.setSessionConfigOption(params, signal),
-    )
-    .onRequest(methods.agent.session.prompt, ({ params, signal }) => implementation.prompt(params, signal))
-    .onNotification(methods.agent.session.cancel, ({ params }) => implementation.cancel(params))
+  let connection
+  if (typeof createAgentRouter === 'function' && methods?.agent && methods?.client) {
+    const router = createAgentRouter({ name: AGENT_NAME })
+      .onRequest(methods.agent.initialize, ({ params }) => implementation.initialize(params))
+      .onRequest(methods.agent.authenticate, ({ params }) => implementation.authenticate(params))
+      .onRequest(methods.agent.session.new, ({ params, signal }) => implementation.newSession(params, signal))
+      .onRequest(methods.agent.session.load, ({ params, signal }) => implementation.loadSession(params, signal))
+      .onRequest(methods.agent.session.list, ({ params, signal }) => implementation.listSessions(params, signal))
+      .onRequest(methods.agent.session.resume, ({ params, signal }) => implementation.resumeSession(params, signal))
+      .onRequest(methods.agent.session.close, ({ params }) => implementation.closeSession(params))
+      .onRequest(methods.agent.session.setMode, ({ params }) => implementation.setSessionMode(params))
+      .onRequest(methods.agent.session.setConfigOption, ({ params, signal }) =>
+        implementation.setSessionConfigOption(params, signal),
+      )
+      .onRequest(methods.agent.session.prompt, ({ params, signal }) => implementation.prompt(params, signal))
+      .onNotification(methods.agent.session.cancel, ({ params }) => implementation.cancel(params))
 
-  const connection = router.connect(stream)
-  const conn = connection.client
+    connection = router.connect(stream)
+    const conn = connection.client
+    sendSessionUpdate = (notification) => conn.notify(methods.client.session.update, notification)
+    requestClientPermission = (params, signal) =>
+      conn.request(methods.client.session.requestPermission, params, { signal })
+  } else if (typeof AgentSideConnection === 'function') {
+    const legacyAgent = {
+      initialize: (params) => implementation.initialize(params),
+      authenticate: (params) => implementation.authenticate(params),
+      newSession: (params) => implementation.newSession(params),
+      loadSession: (params) => implementation.loadSession(params),
+      listSessions: (params) => implementation.listSessions(params),
+      resumeSession: (params) => implementation.resumeSession(params),
+      unstable_resumeSession: (params) => implementation.resumeSession(params),
+      closeSession: (params) => implementation.closeSession(params),
+      unstable_closeSession: (params) => implementation.closeSession(params),
+      setSessionMode: (params) => implementation.setSessionMode(params),
+      setSessionConfigOption: (params) => implementation.setSessionConfigOption(params),
+      prompt: (params) => implementation.prompt(params),
+      cancel: (params) => implementation.cancel(params),
+    }
+    connection = new AgentSideConnection(() => legacyAgent, stream)
+    sendSessionUpdate = (notification) => connection.sessionUpdate(notification)
+    requestClientPermission = (params, signal) => awaitWithSignal(connection.requestPermission(params), signal)
+  } else {
+    const exported = Object.keys(deps.acp ?? {}).join(', ') || '(none)'
+    throw new TypeError(
+      `acp-idea: incompatible @agentclientprotocol/sdk (expected agent() router or AgentSideConnection; found exports: ${exported})`,
+    )
+  }
 
   let quiescing
   const quiesce = () => {

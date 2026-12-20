@@ -32,7 +32,10 @@
 
 ## 在 IntelliJ IDEA 中接入
 
-在 DSH Desktop 中安装 `dsh-acp-idea`（`dsh plugin --profile desktop add dsh-acp-idea`）后，执行一次配置脚本（自动备份已有 `~/.jetbrains/acp.json`）：
+1. **在 DSH Desktop 中安装（推荐）**：在 **DSH Desktop → 插件管理** 中搜索并安装 `dsh-acp-idea`（`desktop` profile 由桌面端独占管理，不支持 `dsh plugin --profile desktop`）。
+2. **在其他 profile 中安装（如 `web` / `acp`）**：`web`、`acp` 为 DSH 内置模板，首次使用时自动初始化，可通过 `dsh plugin --profile web add dsh-acp-idea` 或 `dsh plugin --profile acp add dsh-acp-idea` 安装。
+
+安装完成后，执行一次配置脚本（自动备份已有 `~/.jetbrains/acp.json`）：
 
 ```bash
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs

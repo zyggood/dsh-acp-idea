@@ -34,26 +34,43 @@
 
 ## 快速上手
 
-### 1. 在 DSH Desktop 中安装本插件（推荐）
+### 1. 安装本插件（二选一）
 
-在 DeepSeek Harness Desktop 的 **插件管理** 中搜索并安装 `dsh-acp-idea`，或直接通过命令行从 npm 安装：
+#### 方式 A：在 DSH Desktop 中安装本插件（推荐）
+
+在 DeepSeek Harness Desktop 的 **插件管理** 界面中搜索并安装 `dsh-acp-idea`（或填写 `github:zyggood/dsh-acp-idea`）。安装后会在 Desktop 中自动启用环回桥接，无需任何额外配置。
+
+> 说明：`desktop` profile 由 Electron 桌面应用独占管理，DSH CLI 会禁止 `dsh plugin --profile desktop add ...`（报错 `profile "desktop" is managed exclusively by the Electron application`）。
+
+#### 方式 B：在其他 profile（如 `web` / `acp`）中通过 CLI 安装
+
+`web`、`acp` 等均为 DSH 官方内置的 profile 模板，首次运行 `dsh plugin --profile <name> ...` 时会自动初始化，无需手动创建：
 
 ```bash
-dsh plugin --profile desktop add dsh-acp-idea
+# 安装到 web profile（启动 `dsh web` 时自动开启环回桥接）
+dsh plugin --profile web add dsh-acp-idea
+
+# 或安装到 acp profile（独立 CLI stdio 模式）
+dsh plugin --profile acp add dsh-acp-idea
+# GitHub 源：
+dsh plugin --profile acp add github:zyggood/dsh-acp-idea
 ```
 
-（也可使用 GitHub 源 `dsh plugin --profile desktop add github:zyggood/dsh-acp-idea`，或将本地源码目录 link 到 Desktop profile。）安装后会在 Desktop 中自动启用环回桥接，无需任何额外配置。
+> 也可直接全局安装启动器：`npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
 
 ### 2. 一键写入 `~/.jetbrains/acp.json` 接入 IntelliJ IDEA
 
 直接运行已安装插件目录中的配置脚本（在源码目录中也可运行 `node bin/setup-idea.mjs`）：
 
 ```bash
-# 先预览生成的配置（不写文件）
+# Desktop 安装路径：先预览生成的配置（不写文件）
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
 # 确认写入（如已有 acp.json 会自动备份）
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
+
+# 如安装在其他 profile（例如 web / acp），将路径中的 desktop 替换为对应 profile 名：
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
 ```
 
 常用参数：
@@ -67,8 +84,6 @@ node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --prov
 ```
 
 完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，即可选择 **DeepSeek Harness (IDEA)** 开始使用。
-
-> 提示：如果只想独立命令行使用（不安装到 Desktop），可执行 `npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
 
 ## 测试与验证
 
@@ -88,11 +103,15 @@ npm run test:all
 
 ## 兼容性说明
 
-- 同时兼容 **DSH `0.2.x`**（如 `0.2.1-rc.3`）与 **DSH `0.3.0-rc.1+`**：
+- **JetBrains IntelliJ IDEA（及同代 JetBrains IDE）**：
+  - 需 **2025.3+** 且启用 JetBrains AI Assistant / AI Chat（原生支持 `~/.jetbrains/acp.json` 自定义 ACP Agent）。
+  - **2026.3+** 进一步支持内置 MCP Server（`jetbrains_air_ide`）的工具暴露模式配置（Router-only / 直出 / 混合，本插件均已自适应）。
+- **Node.js**：需 `>= 22.0.0`（`setup-idea.mjs` 会自动检测并在系统存在多版本 Node 时选择 `>= 22` 的可执行文件）。
+- **DSH**：同时兼容 **DSH `0.2.x`**（如 `0.2.1-rc.3`）与 **DSH `0.3.0-rc.1+`**（已验证至 `0.3.0-rc.4`）：
   - 运行时自动探测 `agent.model`（`0.3.0+` 原生模型句柄 + 1 参 `installModelSelection(agentCtx)`）与 `0.2.x` 的 2 参 `installModelSelection(agentCtx, ref)`。
   - 使用 `brandString` 替代已移除的 `ReasoningEffortId`，并在 `session/new` 中优先用 `ctx.fs.resolve/processPath` 规范化 `cwd`。
   - `initialize` 中的图片能力探测带 3 秒超时保护，避免模型列表网络慢导致 IDEA 启动卡死。
-- 支持 `@agentclientprotocol/sdk` `1.4.0`。
+- **`@agentclientprotocol/sdk`**：优先从当前宿主 DSH 解析并支持 `1.4.0`（`agent()` 路由 API），同时兼容仅提供 `AgentSideConnection` 的旧版 SDK（自动回退）。
 
 ## Phase 2 路线图
 

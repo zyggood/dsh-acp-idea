@@ -31,7 +31,10 @@ In DSH Desktop **Plugins -> IDEA ACP Bridge**, you can configure `maskDshTools` 
 
 ## Connect IntelliJ IDEA
 
-Install `dsh-acp-idea` in DSH Desktop (`dsh plugin --profile desktop add dsh-acp-idea`), then run once (backs up any existing `~/.jetbrains/acp.json`):
+1. **Install in DSH Desktop (recommended)**: Install `dsh-acp-idea` from **DSH Desktop -> Plugins** (note: `dsh plugin --profile desktop` is disallowed by DSH CLI because the `desktop` profile is managed exclusively by the Electron app).
+2. **Install in another profile (`web` / `acp`)**: Both `web` and `acp` are built-in DSH templates initialized automatically on first use — run `dsh plugin --profile web add dsh-acp-idea` or `dsh plugin --profile acp add dsh-acp-idea`.
+
+Then run once (backs up any existing `~/.jetbrains/acp.json`):
 
 ```bash
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
