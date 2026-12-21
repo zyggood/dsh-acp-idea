@@ -47,6 +47,7 @@ import {
   resolveAvailableCommandsUpdate,
   tryExecutePresetCommand,
   tryExecuteSlashCommand,
+  tryExecuteTeamCommand,
 } from '../lib/commands.js'
 import {
   AcpContentError,
@@ -80,6 +81,7 @@ import {
 import { todosToAcpPlan } from '../lib/plan.js'
 import { buildReplayUpdates } from '../lib/replay.js'
 import { AcpPresetControl, AcpPresetError, PRESET_CONFIG_ID } from '../lib/presets.js'
+import { AcpTeamControl, AcpTeamError, TEAM_CONFIG_ID } from '../lib/team.js'
 import {
   buildToolCallUpdate,
   buildToolResultUpdate,
@@ -2613,6 +2615,126 @@ describe('ACP SDK compatibility (AgentSideConnection fallback)', () => {
           },
         }),
       /incompatible @agentclientprotocol\/sdk/,
+    )
+  })
+})
+
+describe('agent teams toggle (ACP configOptions, /team, & live sync)', () => {
+  it('omits agent_team when agentTeams is unmounted and bridges it when mounted', async () => {
+    const unmounted = new AcpTeamControl({ get: () => undefined }, { session: {}, ctx: {} })
+    assert.equal(unmounted.isAvailable(), false)
+    assert.equal(unmounted.configOption(), undefined)
+    await assert.rejects(() => unmounted.setEnabled('on'), AcpTeamError)
+
+    let enabled = false
+    const fakeAgentTeams = {
+      isEnabled: () => enabled,
+      setEnabled: async (_agent, next) => {
+        enabled = next
+      },
+    }
+    const fakeCtx = { get: (k) => (k === 'agentTeams' ? fakeAgentTeams : undefined) }
+    const ctrl = new AcpTeamControl(fakeCtx, { session: {}, ctx: {} })
+
+    assert.equal(ctrl.isAvailable(), true)
+    const offOpt = ctrl.configOption()
+    assert.equal(offOpt.id, TEAM_CONFIG_ID)
+    assert.equal(offOpt.type, 'select')
+    assert.equal(offOpt.currentValue, 'off')
+    assert.deepEqual(
+      offOpt.options.map((o) => o.value),
+      ['off', 'on'],
+    )
+
+    assert.equal(await ctrl.setEnabled('on'), true)
+    assert.equal(ctrl.configOption().currentValue, 'on')
+
+    assert.equal(await ctrl.setEnabled(false), false)
+    assert.equal(ctrl.configOption().currentValue, 'off')
+
+    await assert.rejects(() => ctrl.setEnabled('maybe'), AcpTeamError)
+
+    // /team slash command & available_commands_update
+    const statusOut = await tryExecuteTeamCommand(ctrl, '/team')
+    assert.equal(statusOut.ok, true)
+    assert.match(statusOut.text, /Off/)
+
+    const onOut = await tryExecuteTeamCommand(ctrl, '/team on')
+    assert.equal(onOut.ok, true)
+    assert.equal(onOut.changed, true)
+    assert.equal(enabled, true)
+
+    const offOut = await tryExecuteTeamCommand(ctrl, '/team off')
+    assert.equal(offOut.ok, true)
+    assert.equal(offOut.changed, true)
+    assert.equal(enabled, false)
+
+    const badOut = await tryExecuteTeamCommand(ctrl, '/team invalid')
+    assert.equal(badOut.ok, false)
+
+    const cmds = buildAvailableCommandsUpdate(fakeCtx, {})
+    assert.ok(cmds.availableCommands.some((c) => c.name === 'team'))
+  })
+
+  it('IdeaAcpSession exposes agent_team in configOptions, handles setConfig without duplicate push, and syncs team/mode events', async () => {
+    const { IdeaAcpSession } = await import('../lib/session.js')
+    let teamEnabled = false
+    const notifications = []
+    let sessionRef
+    const fakeAgent = {
+      id: 'sess-team-1',
+      ctx: {},
+      session: { id: 'sess-team-1', seq: 0, header: { cwd: '/repo' } },
+      dispose: async () => {},
+    }
+    const fakeAgentTeams = {
+      isEnabled: () => teamEnabled,
+      setEnabled: async (_agent, next) => {
+        teamEnabled = next
+        sessionRef?.onSessionEvent(fakeAgent.session, { type: 'team/mode', data: { enabled: next } })
+      },
+    }
+    const fakeCtx = {
+      get: (key) => {
+        if (key === 'agentTeams') return fakeAgentTeams
+        return undefined
+      },
+      logger: { warn: () => {} },
+    }
+    const fakeDeps = { llm: { errorChain: (e) => String(e) }, acp: {} }
+    const fakeModelControl = { options: async () => [] }
+
+    sessionRef = new IdeaAcpSession(
+      fakeCtx,
+      fakeDeps,
+      '/repo',
+      { agent: fakeAgent, dispose: async () => {} },
+      fakeModelControl,
+      async (payload) => {
+        notifications.push(payload)
+      },
+    )
+
+    const initial = await sessionRef.configOptions()
+    const teamOpt = initial.find((o) => o.id === TEAM_CONFIG_ID)
+    assert.ok(teamOpt)
+    assert.equal(teamOpt.currentValue, 'off')
+
+    // setConfig('agent_team', 'on') returns refreshed options and suppresses duplicate push
+    const updated = await sessionRef.setConfig(TEAM_CONFIG_ID, 'on')
+    assert.equal(updated.find((o) => o.id === TEAM_CONFIG_ID).currentValue, 'on')
+    assert.equal(notifications.length, 0)
+
+    // External team/mode change (e.g. from DSH Desktop) pushes config_option_update
+    teamEnabled = false
+    sessionRef.onSessionEvent(fakeAgent.session, { type: 'team/mode', data: { enabled: false } })
+    await new Promise((r) => setTimeout(r, 20))
+    await sessionRef.drainUpdates()
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0].update.sessionUpdate, 'config_option_update')
+    assert.equal(
+      notifications[0].update.configOptions.find((o) => o.id === TEAM_CONFIG_ID).currentValue,
+      'off',
     )
   })
 })

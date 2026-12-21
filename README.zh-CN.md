@@ -19,6 +19,7 @@
   - 完整支持 `session/list`（带标题 `title` 与 `updatedAt`，自动过滤 0 消息空白会话）、`session/load`（历史回放 + 支持活跃会话无缝复用/跨连接接管）、`session/resume`、`session/close` 及实时 `session_info_update`。
   - IDEA 预创建的空白会话不会提前落盘，关闭自动清理，不再污染 Desktop 的「未分组」列表；实际发消息后若项目路径已注册为 Desktop 工作区，会自动归组到对应工作区下。
 - **DSH 预设（Agent Preset）挂载与选择**：新建/恢复会话自动挂载 DSH 预设；在发出第一条消息前支持通过 ACP `configOptions`（`agent_preset`）或 `/preset` 切换预设，首轮开始后按 DSH 规则自动隐藏并锁定。
+- **智能体团队协作（`agent_team` 与 `/team`）**：将 DSH `ctx.agentTeams` 映射为 ACP `configOptions` 开关（`Off` / `On`）与 `/team [on|off]` 斜杠命令，支持对话前及对话中随时切换，并与 DSH Desktop 双向同步 `team/mode` 状态。
 - **Mode 模式切换 & 模型控制**：
   - 将 DSH `permissionPresets` + `planMode` 映射为 IDEA 模式切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`），双向同步 `current_mode_update`；
   - 通过 `configOptions` 实时切换 Provider/Model 与 `reasoning_effort`。

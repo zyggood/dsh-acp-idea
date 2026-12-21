@@ -37,13 +37,14 @@ import {
   canBridgeUserQuestion,
 } from './lib/permissions.js'
 import { AcpPresetError } from './lib/presets.js'
+import { AcpTeamError } from './lib/team.js'
 import { readPersistedSessionMeta } from './lib/replay.js'
 import { IdeaAcpSession } from './lib/session.js'
 
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.8'
+const AGENT_VERSION = '0.1.9'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -829,7 +830,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         if (
           error instanceof AcpModelConfigError ||
           error instanceof AcpPresetError ||
-          error instanceof AcpModeError
+          error instanceof AcpModeError ||
+          error instanceof AcpTeamError
         ) {
           throw invalidParams(error.message)
         }

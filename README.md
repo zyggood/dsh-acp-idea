@@ -13,6 +13,7 @@ While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` ex
 - **Inline local images in answers**: Markdown image links that point at local files (`![shot](<C:\tmp\a.png>)`) are projected onto `file:` URLs for the live stream and `session/load` replay, because IDEA's Swing renderer cannot load a bare Windows path — DSH Desktop keeps its own projection
 - **Clean Session Lifecycle & Workspace Grouping**: suppresses blank speculative sessions from disk & `session/list`, handles active `session/load` tab reuse/handoffs cleanly, replays full history, and auto-attaches real sessions to matching Desktop Workspaces
 - **DSH Agent Presets**: mounts configured/default presets and allows switching via `agent_preset` configOption or `/preset` before the first turn (automatically hidden/locked once a turn starts)
+- **Agent Teams (`agent_team` & `/team`)**: exposes DSH `ctx.agentTeams` as an ACP `configOptions` toggle (`Off` / `On`) and `/team [on|off]` slash command with live `team/mode` sync across Desktop and IDEA
 - **Modes (`session/set_mode` + `current_mode_update`)** backed by DSH `permissionPresets` + `planMode`
 - **Model & Reasoning Effort (`configOptions`)** over DSH `ctx.llm` (dual-compatible with DSH `0.2.x` and `0.3.0-rc.1+`)
 - **Live Plan (`todo/write` -> ACP `plan`)** & **Slash Commands (`available_commands_update` + direct execution)**
