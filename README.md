@@ -44,6 +44,21 @@ dsh plugin --profile web add github:zyggood/dsh-acp-idea
 dsh web
 ```
 
+#### Option C: Standalone CLI (`acp` profile, on-demand / no background process)
+
+Use the built-in `acp` profile when you want IDEA to spawn `dsh --profile acp` on demand over stdio without keeping Desktop or `dsh web` running.
+
+> Note: The `acp` profile disables `agent-preset-registry` by default and mounts base tools directly (no Agent Preset selector in IDEA). Use **Desktop** or **DSH Web CLI (`dsh web`)** if you need the Agent Preset selector.
+
+```bash
+# Install into the `acp` profile
+dsh plugin --profile acp add dsh-acp-idea
+# GitHub fallback:
+dsh plugin --profile acp add github:zyggood/dsh-acp-idea
+```
+
+> Or install the launcher globally: `npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`.
+
 ### 2. Configure `~/.jetbrains/acp.json` (backs up any existing file automatically)
 
 ```bash
@@ -55,7 +70,47 @@ node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 
 # Web CLI install (`dsh web`): connect exclusively to the live loopback bridge (--runtime auto also works)
 node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime bridge
+
+# Standalone CLI install (`acp` profile): spawn `dsh --profile acp` on demand over stdio
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
 ```
+
+### Customizing Standalone `acp` Mode in `~/.jetbrains/acp.json` (`args` & `--patch`)
+
+In standalone CLI (`acp`) mode, you can customize behavior directly via `args` in `~/.jetbrains/acp.json` using built-in launcher flags and/or repeatable `--patch` Cordis YAML overlays:
+
+```json
+{
+  "agent_servers": {
+    "DeepSeek Harness (IDEA CLI)": {
+      "command": "/path/to/node",
+      "args": [
+        "/path/to/dsh-acp-idea/bin/dsh-acp-idea.mjs",
+        "--runtime", "cli",
+        "--profile", "acp",
+        "--provider", "deepseek-official",
+        "--model", "deepseek-v4-flash",
+        "--permission-mode", "workspace-write",
+        "--mask-dsh-tools", "off",
+        "--patch", "/path/to/custom-override.yml"
+      ],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-api-key"
+      },
+      "use_idea_mcp": true
+    }
+  }
+}
+```
+
+Supported flags for standalone `acp` mode:
+
+- `--runtime cli` / `--profile <name>`: launch standalone `dsh` over stdio using the given profile (default: `acp`).
+- `--provider <id>` / `--model <id>`: default LLM provider and model for new sessions.
+- `--permission-mode <preset>`: default permission mode for new sessions (`read-only` | `workspace-write` | `danger-full-access` | `auto`).
+- `--mask-dsh-tools <mode>`: mask overlapping DSH built-in tools when IDEA MCP is active (`off` | `file-io` | `file-and-search`).
+- `--patch <path>`: extra Cordis patch YAML overlay applied after the profile layer (repeatable) to customize providers/models, system prompt, plugin toggles, or tools.
+- `--trace <file>`: optional path to log bidirectional JSON-RPC frames for debugging.
 
 ## Compatibility
 

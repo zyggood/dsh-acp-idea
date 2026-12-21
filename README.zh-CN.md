@@ -35,7 +35,7 @@
 
 ## 快速上手
 
-### 1. 安装本插件（二选一）
+### 1. 安装本插件（三选一）
 
 #### 方式 A：在 DSH Desktop 中安装本插件（推荐）
 
@@ -57,6 +57,21 @@ dsh plugin --profile web add github:zyggood/dsh-acp-idea
 dsh web
 ```
 
+#### 方式 C：独立 CLI 模式（`acp` profile，按需拉起、无需后台常驻）
+
+当你不想常驻运行 Desktop 或 `dsh web`、希望由 IDEA 按需通过 stdio 拉起 `dsh --profile acp` 时，可以使用内置 `acp` profile。
+
+> 说明：`acp` profile 默认禁用 `agent-preset-registry`，直接平铺挂载基础工具（IDEA 中不会出现 Preset 预设下拉框）。如果需要预设选择，请使用 **DSH Desktop** 或 **DSH Web CLI（`dsh web`）**。
+
+```bash
+# 安装到 acp profile
+dsh plugin --profile acp add dsh-acp-idea
+# GitHub 源：
+dsh plugin --profile acp add github:zyggood/dsh-acp-idea
+```
+
+> 也可直接全局安装启动器：`npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`。
+
 ### 2. 一键写入 `~/.jetbrains/acp.json` 接入 IntelliJ IDEA
 
 直接运行已安装插件目录中的配置脚本（在源码目录中也可运行 `node bin/setup-idea.mjs`）：
@@ -70,7 +85,47 @@ node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 
 # Web CLI 安装路径（dsh web）：专连环回桥接（使用 --runtime auto 同样可用）
 node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime bridge
+
+# 独立 CLI 安装路径（acp profile）：由 IDEA 按需拉起 `dsh --profile acp`
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
 ```
+
+### 在 `~/.jetbrains/acp.json` 中自定义 `acp` 模式（内置参数与 `--patch`）
+
+独立 CLI（`acp`）模式下，可以直接在 `~/.jetbrains/acp.json` 的 `args` 中通过内置参数和/或可重复传入的 `--patch` Cordis YAML 补丁覆盖默认行为：
+
+```json
+{
+  "agent_servers": {
+    "DeepSeek Harness (IDEA CLI)": {
+      "command": "/path/to/node",
+      "args": [
+        "/path/to/dsh-acp-idea/bin/dsh-acp-idea.mjs",
+        "--runtime", "cli",
+        "--profile", "acp",
+        "--provider", "deepseek-official",
+        "--model", "deepseek-v4-flash",
+        "--permission-mode", "workspace-write",
+        "--mask-dsh-tools", "off",
+        "--patch", "/path/to/custom-override.yml"
+      ],
+      "env": {
+        "DEEPSEEK_API_KEY": "your-api-key"
+      },
+      "use_idea_mcp": true
+    }
+  }
+}
+```
+
+常用参数说明：
+
+- `--runtime cli` / `--profile <name>`：以 stdio 模式拉起独立 `dsh` 进程，并指定 profile（默认 `acp`）。
+- `--provider <id>` / `--model <id>`：新会话的默认 LLM Provider 与模型。
+- `--permission-mode <preset>`：新会话的默认权限模式（`read-only` | `workspace-write` | `danger-full-access` | `auto`）。
+- `--mask-dsh-tools <mode>`：IDEA MCP 就绪时屏蔽重叠的 DSH 内置工具（`off` | `file-io` | `file-and-search`）。
+- `--patch <path>`：在 profile 配置层之上叠加额外 Cordis YAML 补丁（可重复传入），用于自定义 Provider/模型、系统提示词、插件开关或工具增减。
+- `--trace <file>`：可选，双向记录 JSON-RPC 协议帧便于联调排障。
 
 常用参数：
 
