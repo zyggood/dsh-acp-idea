@@ -4,13 +4,13 @@
 
 面向 **JetBrains IntelliJ IDEA** 原生 ACP（Agent Client Protocol）体验打造的 **DeepSeek Harness (`dsh`)** 插件。
 
-官方内置的 `@deepseek-ai/dsh-acp` 是纯自动化（automation-only）协议桥，刻意省略了流式输出、原生 Diff、历史回放、模式切换、预设、Plan、斜杠命令与嵌入上下文。`dsh-acp-idea` 在不破坏 DSH 原生能力的前提下，把这些交互能力完整映射到标准 ACP v1，并支持**直接桥接正在运行的 DSH Desktop**，让 IDEA 中的 DSH 拥有原生 IDE 编程智能体体验。
+官方内置的 `@deepseek-ai/dsh-acp` 是纯自动化（automation-only）协议桥，刻意省略了流式输出、原生 Diff、历史回放、模式切换、预设、Plan、斜杠命令与嵌入上下文。`dsh-acp-idea` 在不破坏 DSH 原生能力的前提下，把这些交互能力完整映射到标准 ACP v1，并支持**直接桥接正在运行的 DSH Desktop 或 DSH Web（`dsh web`）**，让 IDEA 中的 DSH 拥有原生 IDE 编程智能体体验。
 
 ## 核心能力
 
-- **Desktop 活进程环回桥接（推荐，握手 < 50ms）**：
-  - 安装到 **DSH Desktop** 后，插件会自动开启仅限本机 `127.0.0.1` + 256-bit 随机 Token 鉴权的 NDJSON-RPC 桥接（`$DSH_HOME/acp-idea/endpoint.json`），**不改 Desktop 的系统提示词、不占用 stdout**。
-  - IDEA 侧启动器（默认 `--runtime auto`）自动秒连活进程，直接复用你在 Desktop 中配置的**全部 Provider/模型、已安装插件、权限预设与会话**；Desktop 退出升级/重启时自动缓冲 `stdin` 并等待 Desktop 恢复（写入 `shutdown.json` 标记 + 检测 Windows NSIS 更新/目录替换），绝不拉起 `DeepSeek Harness.exe` 锁盘阻碍升级；若本机安装了独立 `@deepseek-ai/dsh` CLI 可安全回退，Windows 下 Desktop 关闭后若需显式允许回退拉起 `DeepSeek Harness.exe` 可设置 `DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK=1` 或 `--runtime desktop`。
+- **Desktop / Web 活进程环回桥接（推荐，握手 < 50ms）**：
+  - 安装到 **DSH Desktop** 或 **DSH Web CLI（`web` profile）** 后，插件会自动开启仅限本机 `127.0.0.1` + 256-bit 随机 Token 鉴权的 NDJSON-RPC 桥接（`$DSH_HOME/acp-idea/endpoint.json`），**不改宿主系统提示词、不占用 stdout**。
+  - IDEA 侧启动器自动秒连活进程，直接复用你在 Desktop 或 `dsh web` 中配置的**全部 Provider/模型、已安装插件、Agent 预设（Presets）与会话**；使用 `dsh web` 时纯 Node.js 运行，无需启动 Electron 桌面端；Desktop 退出升级/重启时自动缓冲 `stdin` 并等待 Desktop 恢复（写入 `shutdown.json` 标记 + 检测 Windows NSIS 更新/目录替换），绝不拉起 `DeepSeek Harness.exe` 锁盘阻碍升级。
 - **逐 Token 实时流式输出**：监听 DSH `agent/assistant-stream`，实时推送 `agent_thought_chunk`（思考过程）与 `agent_message_chunk`，并与已提交的 `assistant/message` 精确去重。
 - **原生 Diff 审阅与文件行号跳转**：直接复用 DSH 工具的 `presentCall` / `presentResult` 呈现层，输出语义 `kind`（`read` / `edit` / `search` / `execute` / `fetch` 等）、绝对路径 `locations`（点击直达文件与行号）以及结构化 `{ type: "diff", path, oldText, newText }`，触发 IDEA 原生 Diff 视图。
 - **IDEA 选区与 `@文件` 嵌入上下文（`embeddedContext: true`）**：完整支持 `resource`（文本文件/代码选区/图片 blob）、`resource_link` 与内联图片。
@@ -43,21 +43,19 @@
 
 > 说明：`desktop` profile 由 Electron 桌面应用独占管理，DSH CLI 会禁止 `dsh plugin --profile desktop add ...`（报错 `profile "desktop" is managed exclusively by the Electron application`）。
 
-#### 方式 B：在其他 profile（如 `web` / `acp`）中通过 CLI 安装
+#### 方式 B：在 DSH Web CLI（`web` profile）中安装（无需启动 Desktop 桌面端）
 
-`web`、`acp` 等均为 DSH 官方内置的 profile 模板，首次运行 `dsh plugin --profile <name> ...` 时会自动初始化，无需手动创建：
+`web` 是 DSH 官方内置的 profile 模板，纯 Node.js 运行并完整支持 Agent 预设与插件生态，首次运行 `dsh plugin --profile web ...` 时会自动初始化，无需手动创建：
 
 ```bash
 # 安装到 web profile（启动 `dsh web` 时自动开启环回桥接）
 dsh plugin --profile web add dsh-acp-idea
-
-# 或安装到 acp profile（独立 CLI stdio 模式）
-dsh plugin --profile acp add dsh-acp-idea
 # GitHub 源：
-dsh plugin --profile acp add github:zyggood/dsh-acp-idea
-```
+dsh plugin --profile web add github:zyggood/dsh-acp-idea
 
-> 也可直接全局安装启动器：`npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`，启动器会自动生成面向 `dsh --profile acp` 的隔离补丁并保证 stdout 纯净。
+# 启动无桌面 GUI 的 Web 运行时（自动暴露环回 ACP 桥接）
+dsh web
+```
 
 ### 2. 一键写入 `~/.jetbrains/acp.json` 接入 IntelliJ IDEA
 
@@ -67,21 +65,21 @@ dsh plugin --profile acp add github:zyggood/dsh-acp-idea
 # Desktop 安装路径：先预览生成的配置（不写文件）
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
-# 确认写入（如已有 acp.json 会自动备份）
+# 确认写入（如已有 acp.json 会自动备份，默认 --runtime auto 连接正在运行的 Desktop/Web 桥接）
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 
-# 如安装在其他 profile（例如 web / acp），将路径中的 desktop 替换为对应 profile 名：
-node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
+# Web CLI 安装路径（dsh web）：专连环回桥接（使用 --runtime auto 同样可用）
+node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime bridge
 ```
 
 常用参数：
 
 ```bash
-# 指定运行时模式：auto（默认，优先连活 Desktop，回退 CLI）| bridge | cli | desktop
-node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime auto
+# 指定运行时模式：auto（默认，优先连活 Desktop/Web 桥接）| bridge（专连环回桥接）
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime bridge
 
-# 自定义回退 CLI 时的默认模型，或开启协议抓包日志便于调试
-node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --provider deepseek-official --model deepseek-v4-pro --trace ./acp-trace.log
+# 开启协议抓包日志便于联调
+node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --trace ./acp-trace.log
 ```
 
 完成后在 IntelliJ IDEA 打开 **AI Chat** 工具窗口，即可选择 **DeepSeek Harness (IDEA)** 开始使用。

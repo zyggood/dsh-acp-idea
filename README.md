@@ -4,9 +4,9 @@ English | [中文](README.zh-CN.md)
 
 A **DeepSeek Harness (`dsh`)** Agent Client Protocol (ACP v1) plugin built specifically for a native **JetBrains IntelliJ IDEA** experience.
 
-While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` exposes the full interactive ACP v1 surface and supports **bridging directly into a live DSH Desktop instance** (with automatic fallback to standalone `dsh --profile acp`):
+While `@deepseek-ai/dsh-acp` is intentionally automation-only, `dsh-acp-idea` exposes the full interactive ACP v1 surface by **bridging directly into a live DSH Desktop or DSH Web (`dsh web`) runtime**:
 
-- **Live Desktop Loopback Bridge (< 50ms handshake) & Upgrade-Safe Fallback**: Non-invasively serves loopback (`127.0.0.1`) token-authenticated ACP inside DSH Desktop without touching Desktop's system prompt or stdio — letting IDEA inherit all Desktop providers, models, plugins, presets, and sessions. Detects Desktop shutdown/NSIS updates (`shutdown.json`, pending installer version, `DeepSeek Harness.old-*`) and buffers `stdin` while waiting for Desktop to return instead of locking `DeepSeek Harness.exe` during Windows upgrades (set `DSH_ACP_IDEA_ALLOW_DESKTOP_EXE_FALLBACK=1` or `--runtime desktop` to explicitly allow headless `.exe` fallback).
+- **Live Desktop / Web Loopback Bridge (< 50ms handshake)**: Non-invasively serves loopback (`127.0.0.1`) token-authenticated ACP inside DSH Desktop or headless `dsh web` (Node.js) without touching the system prompt or stdio — letting IDEA inherit all providers, models, plugins, Agent Presets, and sessions. In Desktop mode, detects shutdown/NSIS updates (`shutdown.json`, pending installer version, `DeepSeek Harness.old-*`) and buffers `stdin` while waiting for Desktop to return instead of locking `DeepSeek Harness.exe` during Windows upgrades.
 - **Token-by-token streaming** (`agent/assistant-stream` -> `agent_thought_chunk` / `agent_message_chunk`, deduplicated against committed `assistant/message`)
 - **Native IDEA Diffs & Locations** (bridges DSH `ToolDefinition.presentCall` / `presentResult` into ACP `kind`, `title`, absolute `locations`, and `{ type: "diff", path, oldText, newText }`)
 - **Embedded Context (`embeddedContext: true`)** for IDEA editor selections, open buffers (`resource`), `resource_link`, and raster images
@@ -30,21 +30,19 @@ Install `dsh-acp-idea` (or `github:zyggood/dsh-acp-idea`) from **DSH Desktop -> 
 
 > Note: DSH CLI (`dsh plugin`) intentionally forbids `--profile desktop` because the `desktop` profile is managed exclusively by the Electron Desktop app.
 
-#### Option B: Install into another profile (`web` / `acp`) via CLI
+#### Option B: Install into DSH Web CLI (`web` profile, headless / no Desktop GUI required)
 
-Both `web` and `acp` are built-in DSH profile templates and are automatically initialized on first use (no manual creation needed):
+`web` is a built-in DSH profile running purely on Node.js with full Agent Presets and plugin support, initialized automatically on first use (no manual creation needed):
 
 ```bash
 # Install into the `web` profile (serves the loopback bridge when running `dsh web`)
 dsh plugin --profile web add dsh-acp-idea
-
-# Or install into the `acp` profile (standalone CLI stdio mode)
-dsh plugin --profile acp add dsh-acp-idea
 # GitHub fallback:
-dsh plugin --profile acp add github:zyggood/dsh-acp-idea
-```
+dsh plugin --profile web add github:zyggood/dsh-acp-idea
 
-> Or install the launcher globally for standalone CLI mode: `npm install -g dsh-acp-idea && dsh-acp-idea-setup --runtime cli`.
+# Start the headless Web runtime (exposes the loopback ACP bridge automatically)
+dsh web
+```
 
 ### 2. Configure `~/.jetbrains/acp.json` (backs up any existing file automatically)
 
@@ -52,11 +50,11 @@ dsh plugin --profile acp add github:zyggood/dsh-acp-idea
 # Desktop install: preview generated ~/.jetbrains/acp.json
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs --dry-run
 
-# Apply (default --runtime auto connects to running Desktop or falls back to CLI)
+# Apply (default --runtime auto connects to a running Desktop/Web bridge)
 node ~/.dsh/profiles/desktop/node_modules/dsh-acp-idea/bin/setup-idea.mjs
 
-# If installed in another profile (e.g. `web` or `acp`), replace `desktop` in the path:
-node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
+# Web CLI install (`dsh web`): connect exclusively to the live loopback bridge (--runtime auto also works)
+node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime bridge
 ```
 
 ## Compatibility
