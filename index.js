@@ -17,6 +17,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { Readable, Writable } from 'node:stream'
+import { TERMINAL_AUTH_METHOD_ID, buildAuthMethods, checkAuthStatus } from './lib/auth.js'
 import {
   compareSessionIds,
   decodeSessionListCursor,
@@ -44,7 +45,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.11'
+const AGENT_VERSION = '0.1.12'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -220,6 +221,10 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
 
   const invalidParams = (detail) => RequestError.invalidParams(undefined, detail)
   const internalError = (detail) => RequestError.internalError(undefined, detail)
+  const authRequired = (detail, data) =>
+    typeof RequestError.authRequired === 'function'
+      ? RequestError.authRequired(data, detail)
+      : new RequestError(-32000, detail || 'Authentication required', data)
 
   const persistence = ctx.sessionPersistence
   const logger = ctx.logger
@@ -233,6 +238,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
 
   let closed = false
   let imagePromptEnabled = false
+  let clientSupportsAuth = false
 
   const ownedRecord = (liveAgent) => {
     const record = sessions.get(liveAgent?.session?.id)
@@ -648,9 +654,11 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   // ---- ACP JSON-RPC handlers ----
 
   const implementation = {
-    async initialize(_params) {
+    async initialize(params) {
       const route = resolveDefaultRoute(ctx, config)
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route?.provider, route?.model)
+      const authMethods = buildAuthMethods(params)
+      clientSupportsAuth = authMethods.length > 0
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: {
@@ -675,12 +683,19 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
             close: {},
           },
         },
-        authMethods: [],
+        authMethods,
       }
     },
 
-    authenticate(_params) {
-      return Promise.resolve({})
+    async authenticate(params) {
+      if (params?.methodId === TERMINAL_AUTH_METHOD_ID) {
+        throw invalidParams('Terminal authentication method must be executed interactively by the client.')
+      }
+      const status = await checkAuthStatus(ctx, resolveDefaultRoute(ctx, config))
+      if (!status.authenticated) {
+        throw authRequired(status.reason)
+      }
+      return {}
     },
 
     async newSession(params, signal) {
@@ -856,7 +871,15 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
 
     async prompt(params, requestSignal) {
       assertOpen()
-      return requireSession(brandString(params.sessionId)).prompt(params, imagePromptEnabled, requestSignal)
+      const record = requireSession(brandString(params.sessionId))
+      if (clientSupportsAuth) {
+        const currentRoute = record.modelControl?.currentSelection?.() ?? resolveDefaultRoute(ctx, config)
+        const authStatus = await checkAuthStatus(ctx, currentRoute)
+        if (!authStatus.authenticated) {
+          throw authRequired(authStatus.reason)
+        }
+      }
+      return record.prompt(params, imagePromptEnabled, requestSignal)
     },
 
     cancel(params) {

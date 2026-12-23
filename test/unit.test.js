@@ -11,12 +11,22 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import {
+  TERMINAL_AUTH_METHOD_ID,
+  buildAuthMethods,
+  checkAuthStatus,
+  clientSupportsTerminalAuth,
+  hasCredentialRefInFile,
+  runInteractiveAuth,
+  saveCredentialRefToFile,
+} from '../lib/auth.js'
 import {
   clearShutdownFile,
   readEndpointFile,
@@ -2966,5 +2976,152 @@ describe('co-installed DSH resolution & npx CLI wrapper', () => {
     assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`)
     assert.ok(res.stderr.includes('--presets'), 'expected --presets in help output')
     assert.ok(res.stderr.includes('--no-presets'), 'expected --no-presets in help output')
+  })
+})
+
+describe('ACP terminal auth & AUTH_REQUIRED compliance', () => {
+  it('advertises terminal auth only when client enables terminal auth capability', () => {
+    assert.equal(clientSupportsTerminalAuth(undefined), false)
+    assert.deepEqual(buildAuthMethods({}), [])
+    assert.deepEqual(buildAuthMethods({ clientCapabilities: { terminal: true } }), [])
+
+    assert.deepEqual(buildAuthMethods({ clientCapabilities: { auth: { terminal: true } } }), [
+      {
+        id: TERMINAL_AUTH_METHOD_ID,
+        type: 'terminal',
+        name: 'Configure DeepSeek API Key (Terminal)',
+        description: 'Interactively save DEEPSEEK_API_KEY into $DSH_HOME/.credentials.yaml',
+        args: ['--auth'],
+      },
+    ])
+
+    const legacyMethods = buildAuthMethods(
+      { clientCapabilities: { _meta: { 'terminal-auth': true } } },
+      { authCommand: '/usr/bin/node', authArgs: ['/path/to/dsh-acp-idea.mjs', '--auth', '--dsh-home', '/tmp/dsh'] },
+    )
+    assert.equal(legacyMethods.length, 1)
+    assert.equal(legacyMethods[0].id, TERMINAL_AUTH_METHOD_ID)
+    assert.equal(legacyMethods[0].type, undefined)
+    assert.deepEqual(legacyMethods[0]._meta, {
+      'terminal-auth': {
+        command: '/usr/bin/node',
+        args: ['/path/to/dsh-acp-idea.mjs', '--auth', '--dsh-home', '/tmp/dsh'],
+        label: 'Configure DeepSeek API Key (Terminal)',
+      },
+    })
+  })
+
+  it('checkAuthStatus fails open without deepseekAuth or on custom providers, and flags missing DeepSeek creds', async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-auth-empty-'))
+    try {
+      assert.deepEqual(
+        await checkAuthStatus({ get: () => undefined }, { provider: 'deepseek-official' }, { env: {}, dshHome: emptyHome }),
+        { authenticated: true },
+      )
+
+      const unconfiguredAuth = {
+        routeKind: (p) => (p === 'deepseek-official' ? 'api-key' : undefined),
+        candidates: () => [{ kind: 'api-key', configured: async () => false }],
+      }
+      const ctxUnconfigured = { get: (name) => (name === 'deepseekAuth' ? unconfiguredAuth : undefined) }
+
+      assert.deepEqual(await checkAuthStatus(ctxUnconfigured, { provider: 'llmsec' }, { env: {}, dshHome: emptyHome }), {
+        authenticated: true,
+      })
+      assert.deepEqual(
+        await checkAuthStatus(
+          ctxUnconfigured,
+          { provider: 'deepseek-official' },
+          { env: { DEEPSEEK_API_KEY: 'sk-test' }, dshHome: emptyHome },
+        ),
+        { authenticated: true },
+      )
+      const missing = await checkAuthStatus(ctxUnconfigured, { provider: 'deepseek-official' }, { env: {}, dshHome: emptyHome })
+      assert.equal(missing.authenticated, false)
+      assert.match(missing.reason ?? '', /DEEPSEEK_API_KEY/)
+
+      assert.equal(hasCredentialRefInFile('DEEPSEEK_API_KEY', { dshHome: emptyHome }), false)
+      saveCredentialRefToFile('DEEPSEEK_API_KEY', 'sk-disk-key-1234', { dshHome: emptyHome })
+      assert.equal(hasCredentialRefInFile('DEEPSEEK_API_KEY', { dshHome: emptyHome }), true)
+      assert.deepEqual(
+        await checkAuthStatus(ctxUnconfigured, { provider: 'deepseek-official' }, { env: {}, dshHome: emptyHome }),
+        { authenticated: true },
+      )
+
+      const configuredAuth = {
+        routeKind: () => 'account',
+        candidates: () => [{ kind: 'account', configured: async () => true }],
+      }
+      assert.deepEqual(
+        await checkAuthStatus(
+          { get: (name) => (name === 'deepseekAuth' ? configuredAuth : undefined) },
+          { provider: 'deepseek-account' },
+          { env: {}, dshHome: emptyHome },
+        ),
+        { authenticated: true },
+      )
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+    }
+  })
+
+  it('saveCredentialRefToFile writes version:1 credentials.yaml, preserves sibling keys/records, and validates input', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-auth-'))
+    try {
+      const credsPath = join(root, '.credentials.yaml')
+      const created = saveCredentialRefToFile('DEEPSEEK_API_KEY', 'sk-1234567890abcdef', { credentialsPath: credsPath })
+      assert.equal(created.filePath, credsPath)
+      assert.ok(!created.masked.includes('1234567890'))
+      assert.equal(
+        readFileSync(credsPath, 'utf8'),
+        'version: 1\nrefs:\n  DEEPSEEK_API_KEY: "sk-1234567890abcdef"\n',
+      )
+
+      writeFileSync(
+        credsPath,
+        'version: 1\nrefs:\n  OTHER_KEY: "keep-me"\n  DEEPSEEK_API_KEY: "old"\nrecords:\n  account/deepseek:\n    kind: grant\n    payload:\n      ok: true\n',
+        'utf8',
+      )
+      saveCredentialRefToFile('DEEPSEEK_API_KEY', 'sk-new-secret-value-9999', { credentialsPath: credsPath })
+      const updated = readFileSync(credsPath, 'utf8')
+      assert.ok(updated.includes('  OTHER_KEY: "keep-me"'))
+      assert.ok(updated.includes('  DEEPSEEK_API_KEY: "sk-new-secret-value-9999"'))
+      assert.ok(updated.includes('records:\n  account/deepseek:'))
+
+      assert.throws(() => saveCredentialRefToFile('DEEPSEEK_API_KEY', '   ', { credentialsPath: credsPath }))
+      assert.throws(() => saveCredentialRefToFile('DEEPSEEK_API_KEY', 'sk-bad\nline', { credentialsPath: credsPath }))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runInteractiveAuth saves piped API key with masked output and cancels on empty input', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-auth-cli-'))
+    try {
+      const credsPath = join(root, '.credentials.yaml')
+      const secret = 'sk-super-secret-value-1234'
+
+      const inputOk = new PassThrough()
+      const outputOk = new PassThrough()
+      let capturedOk = ''
+      outputOk.on('data', (chunk) => {
+        capturedOk += chunk.toString('utf8')
+      })
+      const codePromise = runInteractiveAuth({ credentialsPath: credsPath, input: inputOk, output: outputOk })
+      inputOk.end(`${secret}\n`)
+      const code = await codePromise
+      assert.equal(code, 0)
+      assert.ok(readFileSync(credsPath, 'utf8').includes(`DEEPSEEK_API_KEY: "${secret}"`))
+      assert.ok(capturedOk.includes('Saved DEEPSEEK_API_KEY'))
+      assert.ok(!capturedOk.includes('super-secret'))
+
+      const inputEmpty = new PassThrough()
+      const outputEmpty = new PassThrough()
+      const cancelPromise = runInteractiveAuth({ credentialsPath: credsPath, input: inputEmpty, output: outputEmpty })
+      inputEmpty.end('\n')
+      assert.equal(await cancelPromise, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

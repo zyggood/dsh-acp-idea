@@ -128,7 +128,8 @@ node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime 
 - `--provider <id>` / `--model <id>`：新会话的默认 LLM Provider 与模型。
 - `--permission-mode <preset>`：新会话的默认权限模式（`read-only` | `workspace-write` | `danger-full-access` | `auto`）。
 - `--mask-dsh-tools <mode>`：IDEA MCP 就绪时屏蔽重叠的 DSH 内置工具（`off` | `file-io` | `file-and-search`）。
-- `--presets` / `--default-preset <id>`：在独立 `cli`/`desktop` 模式下启用 Agent 预设（`standard` / `chat` / `ptc` / `minimal` / `cordis`），自动完成 host/preset 工具拆分并加载 `@deepseek-ai/dsh-web-app/presets/*.patch.yml`（默认 `standard`）。支持 `DSH_ACP_IDEA_PRESETS` / `DSH_ACP_IDEA_DEFAULT_PRESET` 环境变量，兼容 npm CLI 与 Desktop `app.asar` 自动发现；未找到预设声明且未提供 `--patch` 时自动 fail-open 保留宿主工具。
+- `--presets` / `--no-presets` / `--default-preset <id>`：在独立 `cli`/`desktop` 模式下启用/关闭 Agent 预设（`standard` / `chat` / `ptc` / `minimal` / `cordis`），自动完成 host/preset 工具拆分并加载 `@deepseek-ai/dsh-web-app/presets/*.patch.yml`（默认 `standard`）。支持 `DSH_ACP_IDEA_PRESETS` / `DSH_ACP_IDEA_DEFAULT_PRESET` 环境变量，兼容 npm CLI 与 Desktop `app.asar` 自动发现；未找到预设声明且未提供 `--patch` 时自动 fail-open 保留宿主工具。
+- `--auth` / `--login`（可选 `--dsh-home <path>`）：交互式配置 `DEEPSEEK_API_KEY` 并写入 `$DSH_HOME/.credentials.yaml`（`version: 1` `refs:` 结构，POSIX 下权限 `0600`），用于 ACP Terminal Auth 登录。
 - `--patch <path>`：在 profile 配置层之上叠加额外 Cordis YAML 补丁（可重复传入），用于自定义 Provider/模型、系统提示词、插件开关或工具增减。
 - `--trace <file>`：可选，双向记录 JSON-RPC 协议帧便于联调排障。
 

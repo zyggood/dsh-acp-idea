@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-idea-cli",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "type": "module",
   "description": "Self-contained npx launcher for DeepSeek Harness (dsh) ACP integration in JetBrains IntelliJ IDEA and ACP Registry clients.",
   "license": "MIT",
@@ -31,6 +31,6 @@
   },
   "dependencies": {
     "@deepseek-ai/dsh": "^0.3.0-rc.4",
-    "dsh-acp-idea": "^0.1.11"
+    "dsh-acp-idea": "^0.1.12"
   }
 }

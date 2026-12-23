@@ -20,12 +20,13 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { runInteractiveAuth } from '../lib/auth.js'
 import { readEndpointFile, readShutdownFile, resolveEndpointFilePath } from '../lib/desktop-bridge.js'
 import {
   DEFAULT_SHUTDOWN_GRACE_MS,
@@ -56,12 +57,18 @@ function parseArgs(argv) {
     presets: presetEnv.presets,
     defaultPreset: presetEnv.defaultPreset,
     extraPatches: [],
+    dshHome: '',
+    auth: false,
     help: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '-h' || arg === '--help') {
       opts.help = true
+    } else if (arg === '--auth' || arg === '--login') {
+      opts.auth = true
+    } else if (arg === '--dsh-home' && argv[i + 1]) {
+      opts.dshHome = resolve(argv[++i])
     } else if (arg === '--runtime' && argv[i + 1]) {
       opts.runtime = argv[++i]
     } else if (arg === '--profile' && argv[i + 1]) {
@@ -134,6 +141,7 @@ function createTracer(tracePath) {
   const resolved = resolve(tracePath)
   return (dir, line) => {
     try {
+      mkdirSync(dirname(resolved), { recursive: true })
       appendFileSync(resolved, `${new Date().toISOString()} [${dir}] ${line}\n`, 'utf8')
     } catch {
       // never disrupt protocol traffic on trace write error
@@ -418,11 +426,21 @@ if (opts.help) {
       '  --default-preset <id>  Default Agent Preset when --presets is enabled (default: standard)',
       '  --patch <path>      Extra Cordis patch overlay (repeatable)',
       '  --trace <file>      Log bidirectional JSON-RPC frames to a file for debugging',
+      '  --auth, --login     Interactively configure DEEPSEEK_API_KEY in $DSH_HOME/.credentials.yaml',
       '  -h, --help          Show this help',
       '',
     ].join('\n'),
   )
   process.exit(0)
+}
+
+if (opts.auth) {
+  const code = await runInteractiveAuth({
+    dshHome: opts.dshHome || undefined,
+    input: process.stdin,
+    output: process.stderr,
+  })
+  process.exit(code)
 }
 
 const trace = createTracer(opts.traceLog)
@@ -538,6 +556,11 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   let spawnArgs
   const spawnEnv = { ...process.env }
 
+  const authArgs = [fileURLToPath(import.meta.url), '--auth']
+  if (spawnEnv.DSH_HOME) authArgs.push('--dsh-home', spawnEnv.DSH_HOME)
+  spawnEnv.DSH_ACP_IDEA_AUTH_COMMAND ||= process.execPath
+  spawnEnv.DSH_ACP_IDEA_AUTH_ARGS ||= JSON.stringify(authArgs)
+
   if (selected.kind === 'desktop') {
     spawnExe = selected.desktop.executable
     spawnArgs = ['--expose-internals', selected.desktop.cliEntry, '--profile', opts.profile, '--patch', patchPath]
@@ -590,6 +613,7 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   const fallbackStartedAt = Date.now()
   const inflightPrompts = new Set()
   let recyclingToBridge = false
+  let shuttingDownCleanly = false
 
   const child = spawn(spawnExe, spawnArgs, {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -597,6 +621,7 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   })
 
   const terminateChildCleanly = (forceDelayMs = 2000) => {
+    shuttingDownCleanly = true
     if (!child.stdin.destroyed) child.stdin.end()
     const killTimer = setTimeout(() => {
       if (!child.killed && child.exitCode === null) {
@@ -749,7 +774,9 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
     if (outBuf.trim().length > 0 && isJsonRpcLine(outBuf)) {
       process.stdout.write(`${outBuf.trim()}\n`)
     }
-    if (signal !== null) {
+    if (shuttingDownCleanly) {
+      process.exit(0)
+    } else if (signal !== null) {
       process.kill(process.pid, signal)
     } else {
       process.exit(code ?? 0)
