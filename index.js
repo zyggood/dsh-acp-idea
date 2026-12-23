@@ -17,7 +17,14 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { Readable, Writable } from 'node:stream'
-import { TERMINAL_AUTH_METHOD_ID, buildAuthMethods, checkAuthStatus } from './lib/auth.js'
+import {
+  AGENT_AUTH_METHOD_ID,
+  TERMINAL_AUTH_METHOD_ID,
+  buildAuthMethods,
+  checkAuthStatus,
+  resolvePreferredDeepSeekRoute,
+  signInWithDeepSeekAccount,
+} from './lib/auth.js'
 import {
   compareSessionIds,
   decodeSessionListCursor,
@@ -45,7 +52,7 @@ import { IdeaAcpSession } from './lib/session.js'
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.12'
+const AGENT_VERSION = '0.1.13'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -239,6 +246,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   let closed = false
   let imagePromptEnabled = false
   let clientSupportsAuth = false
+  let hasAgentAuth = false
 
   const ownedRecord = (liveAgent) => {
     const record = sessions.get(liveAgent?.session?.id)
@@ -657,8 +665,18 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
     async initialize(params) {
       const route = resolveDefaultRoute(ctx, config)
       imagePromptEnabled = await supportsAcpImagePrompts(ctx, route?.provider, route?.model)
-      const authMethods = buildAuthMethods(params)
+      // `dsh-deepseek-account` mounts asynchronously behind `credentials` (chokidar init).
+      // Wait briefly in real DSH compositions so `initialize` advertises `deepseek-account`
+      // (`type: "agent"`) without stalling mock tests or DSH 0.2.x runtimes.
+      if (!ctx.get?.('deepseekAccount')?.startSignIn && (ctx.get?.('loader') || ctx.get?.('profileContext'))) {
+        const deadline = Date.now() + 4000
+        while (!closed && !ctx.get?.('deepseekAccount')?.startSignIn && Date.now() < deadline) {
+          await new Promise((res) => setTimeout(res, 100))
+        }
+      }
+      const authMethods = buildAuthMethods(params, { ctx })
       clientSupportsAuth = authMethods.length > 0
+      hasAgentAuth = authMethods.some((m) => m.type === 'agent')
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: {
@@ -687,9 +705,17 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       }
     },
 
-    async authenticate(params) {
+    async authenticate(params, signal) {
       if (params?.methodId === TERMINAL_AUTH_METHOD_ID) {
         throw invalidParams('Terminal authentication method must be executed interactively by the client.')
+      }
+      if (params?.methodId === AGENT_AUTH_METHOD_ID) {
+        try {
+          await signInWithDeepSeekAccount(ctx, { version: AGENT_VERSION, signal })
+          return {}
+        } catch (error) {
+          throw authRequired(error instanceof Error ? error.message : String(error))
+        }
       }
       const status = await checkAuthStatus(ctx, resolveDefaultRoute(ctx, config))
       if (!status.authenticated) {
@@ -702,7 +728,13 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       assertOpen()
       validateWorkspaceParams(params, invalidParams)
       const sessionId = brandString(randomUUID())
-      const route = resolveDefaultRoute(ctx, config)
+      const route = await resolvePreferredDeepSeekRoute(ctx, resolveDefaultRoute(ctx, config))
+      if (hasAgentAuth) {
+        const authStatus = await checkAuthStatus(ctx, route)
+        if (!authStatus.authenticated) {
+          throw authRequired(authStatus.reason)
+        }
+      }
       let record
       try {
         record = await IdeaAcpSession.create(ctx, deps, {
@@ -892,7 +924,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   if (typeof createAgentRouter === 'function' && methods?.agent && methods?.client) {
     const router = createAgentRouter({ name: AGENT_NAME })
       .onRequest(methods.agent.initialize, ({ params }) => implementation.initialize(params))
-      .onRequest(methods.agent.authenticate, ({ params }) => implementation.authenticate(params))
+      .onRequest(methods.agent.authenticate, ({ params, signal }) => implementation.authenticate(params, signal))
       .onRequest(methods.agent.session.new, ({ params, signal }) => implementation.newSession(params, signal))
       .onRequest(methods.agent.session.load, ({ params, signal }) => implementation.loadSession(params, signal))
       .onRequest(methods.agent.session.list, ({ params, signal }) => implementation.listSessions(params, signal))

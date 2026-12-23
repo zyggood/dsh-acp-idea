@@ -19,13 +19,19 @@ import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import {
+  AGENT_AUTH_METHOD_ID,
   TERMINAL_AUTH_METHOD_ID,
   buildAuthMethods,
   checkAuthStatus,
   clientSupportsTerminalAuth,
   hasCredentialRefInFile,
+  hasDeepSeekAccountRecordInFile,
+  openBrowserUrl,
+  resolvePreferredDeepSeekRoute,
   runInteractiveAuth,
   saveCredentialRefToFile,
+  shouldHideUnconfiguredDeepSeekApi,
+  signInWithDeepSeekAccount,
 } from '../lib/auth.js'
 import {
   clearShutdownFile,
@@ -2980,24 +2986,43 @@ describe('co-installed DSH resolution & npx CLI wrapper', () => {
 })
 
 describe('ACP terminal auth & AUTH_REQUIRED compliance', () => {
-  it('advertises terminal auth only when client enables terminal auth capability', () => {
+  it('advertises agent auth when deepseekAccount is mounted and terminal auth only when client enables it', () => {
     assert.equal(clientSupportsTerminalAuth(undefined), false)
-    assert.deepEqual(buildAuthMethods({}), [])
-    assert.deepEqual(buildAuthMethods({ clientCapabilities: { terminal: true } }), [])
+    assert.deepEqual(buildAuthMethods({}, { hasAccountService: false }), [])
+    assert.deepEqual(buildAuthMethods({ clientCapabilities: { terminal: true } }, { hasAccountService: false }), [])
 
-    assert.deepEqual(buildAuthMethods({ clientCapabilities: { auth: { terminal: true } } }), [
+    const agentOnly = buildAuthMethods({}, { hasAccountService: true })
+    assert.deepEqual(agentOnly, [
       {
-        id: TERMINAL_AUTH_METHOD_ID,
-        type: 'terminal',
-        name: 'Configure DeepSeek API Key (Terminal)',
-        description: 'Interactively save DEEPSEEK_API_KEY into $DSH_HOME/.credentials.yaml',
-        args: ['--auth'],
+        id: AGENT_AUTH_METHOD_ID,
+        type: 'agent',
+        name: 'Sign in with DeepSeek Account',
+        description: 'Sign in via browser OAuth using your DeepSeek account',
       },
     ])
 
+    const both = buildAuthMethods(
+      { clientCapabilities: { auth: { terminal: true } } },
+      { hasAccountService: true },
+    )
+    assert.equal(both.length, 2)
+    assert.equal(both[0].id, AGENT_AUTH_METHOD_ID)
+    assert.equal(both[0].type, 'agent')
+    assert.deepEqual(both[1], {
+      id: TERMINAL_AUTH_METHOD_ID,
+      type: 'terminal',
+      name: 'Configure DeepSeek API Key (Terminal)',
+      description: 'Interactively save DEEPSEEK_API_KEY into $DSH_HOME/.credentials.yaml',
+      args: ['--auth'],
+    })
+
     const legacyMethods = buildAuthMethods(
       { clientCapabilities: { _meta: { 'terminal-auth': true } } },
-      { authCommand: '/usr/bin/node', authArgs: ['/path/to/dsh-acp-idea.mjs', '--auth', '--dsh-home', '/tmp/dsh'] },
+      {
+        hasAccountService: false,
+        authCommand: '/usr/bin/node',
+        authArgs: ['/path/to/dsh-acp-idea.mjs', '--auth', '--dsh-home', '/tmp/dsh'],
+      },
     )
     assert.equal(legacyMethods.length, 1)
     assert.equal(legacyMethods[0].id, TERMINAL_AUTH_METHOD_ID)
@@ -3009,6 +3034,276 @@ describe('ACP terminal auth & AUTH_REQUIRED compliance', () => {
         label: 'Configure DeepSeek API Key (Terminal)',
       },
     })
+  })
+
+  it('hasDeepSeekAccountRecordInFile detects persisted deepseek-account-platform/default and legacy account/deepseek grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-acct-rec-'))
+    try {
+      const credsPath = join(root, '.credentials.yaml')
+      assert.equal(hasDeepSeekAccountRecordInFile({ credentialsPath: credsPath }), false)
+      writeFileSync(
+        credsPath,
+        'version: 1\nrefs:\n  OTHER_KEY: "x"\nrecords:\n  account/deepseek:\n    kind: grant\n    payload:\n      token: "t"\n',
+        'utf8',
+      )
+      assert.equal(hasDeepSeekAccountRecordInFile({ credentialsPath: credsPath }), true)
+      writeFileSync(
+        credsPath,
+        'version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: "t"\n      issuer: https://platform.deepseek.com\n',
+        'utf8',
+      )
+      assert.equal(hasDeepSeekAccountRecordInFile({ credentialsPath: credsPath }), true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('signInWithDeepSeekAccount spins up loopback callback, opens browser URL, and resolves on success', async () => {
+    let requestHandler
+    let providedWebServer
+    let disposed = false
+    let wakeState
+    let stateQueue = []
+    let capturedOrigin
+    const openedUrls = []
+
+    const pushState = (state) => {
+      stateQueue.push({ type: 'snapshot', state })
+      wakeState?.()
+      wakeState = undefined
+    }
+
+    const mockAccount = {
+      getState: async () => ({ status: 'signed-out', attempt: null }),
+      startSignIn: async (_client, callbackOrigin) => {
+        assert.notEqual(mockCtx.get('webServer'), undefined, 'webServer must be visible before startSignIn runs')
+        capturedOrigin = callbackOrigin
+        setTimeout(() => {
+          pushState({
+            status: 'signed-out',
+            attempt: { id: 'attempt-1', phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?test=1' },
+          })
+        }, 10)
+        return { status: 'signed-out', attempt: { id: 'attempt-1', phase: 'initializing' } }
+      },
+      async *watchState(signal) {
+        while (!signal.aborted) {
+          if (stateQueue.length > 0) {
+            yield stateQueue.shift()
+            continue
+          }
+          await new Promise((res) => {
+            wakeState = res
+            signal.addEventListener('abort', res, { once: true })
+          })
+        }
+      },
+      cancelSignIn: async () => {},
+    }
+
+    const mockCtx = {
+      get: (name) => {
+        if (name === 'deepseekAccount') return mockAccount
+        if (name === 'webServer') return providedWebServer
+        return undefined
+      },
+      provide: (name, value) => {
+        let active = true
+        const timer = setTimeout(() => {
+          if (active && name === 'webServer') providedWebServer = value
+        }, 15)
+        return () => {
+          active = false
+          clearTimeout(timer)
+          if (name === 'webServer') {
+            providedWebServer = undefined
+            disposed = true
+          }
+        }
+      },
+      on: (event, handler) => {
+        if (event === 'webserver/request') requestHandler = handler
+        return () => {}
+      },
+      waterfall: async (_owner, event, req, res, fallback) => {
+        if (event === 'webserver/request' && requestHandler) {
+          return await requestHandler(req, res, fallback)
+        }
+        return fallback()
+      },
+    }
+
+    // Register a mock webserver/request listener representing dsh-deepseek-account's callback handler
+    mockCtx.on('webserver/request', async (req, res) => {
+      if (req.url?.startsWith('/oauth/callback')) {
+        res.writeHead(200).end('ok')
+        pushState({ status: 'credential-stored', attempt: { id: 'attempt-1', phase: 'succeeded' } })
+      } else {
+        res.writeHead(404).end('not found')
+      }
+    })
+
+    const signInPromise = signInWithDeepSeekAccount(mockCtx, {
+      version: '0.1.12',
+      openUrl: (url) => {
+        openedUrls.push(url)
+        // Simulate browser completing OAuth redirect back to our ephemeral loopback port
+        fetch(`${capturedOrigin}/oauth/callback?code=abc&state=xyz`).catch(() => {})
+        return true
+      },
+    })
+
+    const result = await signInPromise
+    assert.deepEqual(result, { signedIn: true })
+    assert.deepEqual(openedUrls, ['https://platform.deepseek.com/dsh/authorize?test=1'])
+    assert.equal(providedWebServer, undefined)
+    assert.equal(disposed, true)
+  })
+
+  it('signInWithDeepSeekAccount re-authenticates even when already credential-stored and waits for succeeded', async () => {
+    let requestHandler
+    let providedWebServer
+    let disposed = false
+    let wakeState
+    let stateQueue = []
+    let capturedOrigin
+    const openedUrls = []
+
+    const pushState = (state) => {
+      stateQueue.push({ type: 'snapshot', state })
+      wakeState?.()
+      wakeState = undefined
+    }
+
+    const mockAccount = {
+      getState: async () => ({ status: 'credential-stored', attempt: null }),
+      startSignIn: async (_client, callbackOrigin) => {
+        assert.notEqual(mockCtx.get('webServer'), undefined, 'webServer must be visible before startSignIn runs')
+        capturedOrigin = callbackOrigin
+        setTimeout(() => {
+          pushState({
+            status: 'credential-stored',
+            attempt: { id: 'attempt-reauth', phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?reauth=1' },
+          })
+        }, 10)
+        return { status: 'credential-stored', attempt: { id: 'attempt-reauth', phase: 'initializing' } }
+      },
+      async *watchState(signal) {
+        while (!signal.aborted) {
+          if (stateQueue.length > 0) {
+            yield stateQueue.shift()
+            continue
+          }
+          await new Promise((res) => {
+            wakeState = res
+            signal.addEventListener('abort', res, { once: true })
+          })
+        }
+      },
+      cancelSignIn: async () => {},
+    }
+
+    const mockCtx = {
+      get: (name) => {
+        if (name === 'deepseekAccount') return mockAccount
+        if (name === 'webServer') return providedWebServer
+        return undefined
+      },
+      provide: (name, value) => {
+        if (name === 'webServer') providedWebServer = value
+        return () => {
+          if (name === 'webServer') {
+            providedWebServer = undefined
+            disposed = true
+          }
+        }
+      },
+      on: (event, handler) => {
+        if (event === 'webserver/request') requestHandler = handler
+        return () => {}
+      },
+      waterfall: async (_owner, event, req, res, fallback) => {
+        if (event === 'webserver/request' && requestHandler) {
+          return await requestHandler(req, res, fallback)
+        }
+        return fallback()
+      },
+    }
+
+    mockCtx.on('webserver/request', async (req, res) => {
+      if (req.url?.startsWith('/oauth/callback')) {
+        res.writeHead(200).end('ok')
+        pushState({ status: 'credential-stored', attempt: { id: 'attempt-reauth', phase: 'succeeded' } })
+      } else {
+        res.writeHead(404).end('not found')
+      }
+    })
+
+    const result = await signInWithDeepSeekAccount(mockCtx, {
+      version: '0.1.13',
+      openUrl: (url) => {
+        openedUrls.push(url)
+        fetch(`${capturedOrigin}/oauth/callback?code=abc&state=xyz`).catch(() => {})
+        return true
+      },
+    })
+
+    assert.deepEqual(result, { signedIn: true })
+    assert.deepEqual(openedUrls, ['https://platform.deepseek.com/dsh/authorize?reauth=1'])
+    assert.equal(providedWebServer, undefined)
+    assert.equal(disposed, true)
+  })
+
+  it('resolvePreferredDeepSeekRoute and shouldHideUnconfiguredDeepSeekApi prefer deepseek-account when API key is absent', async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-route-'))
+    try {
+      const ctxAccountOnly = {
+        get: (name) => {
+          if (name === 'deepseekAccount') {
+            return { getState: async () => ({ status: 'credential-stored', attempt: null }) }
+          }
+          if (name === 'deepseekAuth') {
+            return { candidates: () => [{ kind: 'api-key', configured: async () => false }] }
+          }
+          return undefined
+        },
+        llm: {
+          listProviders: () => [{ id: 'deepseek-official' }, { id: 'deepseek-account' }],
+          listModels: async (id) =>
+            id === 'deepseek-account' ? [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }] : [{ id: 'deepseek-v4-flash' }],
+        },
+      }
+
+      assert.equal(await shouldHideUnconfiguredDeepSeekApi(ctxAccountOnly, { env: {}, dshHome: emptyHome }), true)
+      assert.deepEqual(
+        await resolvePreferredDeepSeekRoute(
+          ctxAccountOnly,
+          { provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: 'high' },
+          { env: {}, dshHome: emptyHome },
+        ),
+        { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+      )
+
+      // When DEEPSEEK_API_KEY is configured, preserve deepseek-official and do not hide it
+      assert.equal(
+        await shouldHideUnconfiguredDeepSeekApi(ctxAccountOnly, { env: { DEEPSEEK_API_KEY: 'sk-test' }, dshHome: emptyHome }),
+        false,
+      )
+      assert.deepEqual(
+        await resolvePreferredDeepSeekRoute(
+          ctxAccountOnly,
+          { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+          { env: { DEEPSEEK_API_KEY: 'sk-test' }, dshHome: emptyHome },
+        ),
+        { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      )
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+    }
+  })
+
+  it('openBrowserUrl rejects non-http(s) URLs', () => {
+    assert.equal(openBrowserUrl('javascript:alert(1)'), false)
   })
 
   it('checkAuthStatus fails open without deepseekAuth or on custom providers, and flags missing DeepSeek creds', async () => {
@@ -3045,6 +3340,20 @@ describe('ACP terminal auth & AUTH_REQUIRED compliance', () => {
       assert.equal(hasCredentialRefInFile('DEEPSEEK_API_KEY', { dshHome: emptyHome }), true)
       assert.deepEqual(
         await checkAuthStatus(ctxUnconfigured, { provider: 'deepseek-official' }, { env: {}, dshHome: emptyHome }),
+        { authenticated: true },
+      )
+
+      const ctxAccountStored = {
+        get: (name) => {
+          if (name === 'deepseekAuth') return unconfiguredAuth
+          if (name === 'deepseekAccount') {
+            return { getState: async () => ({ status: 'credential-stored', attempt: null }) }
+          }
+          return undefined
+        },
+      }
+      assert.deepEqual(
+        await checkAuthStatus(ctxAccountStored, { provider: 'deepseek-official' }, { env: {}, dshHome: emptyHome }),
         { authenticated: true },
       )
 
