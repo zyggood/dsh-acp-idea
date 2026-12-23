@@ -30,15 +30,20 @@ import { readEndpointFile, readShutdownFile, resolveEndpointFilePath } from '../
 import {
   DEFAULT_SHUTDOWN_GRACE_MS,
   DEFAULT_UPDATE_WAIT_MS,
+  buildPresetOverlayYaml,
   detectDesktopUpdateInProgress,
   evaluateStandaloneFallbackPolicy,
+  findDshWebAppPresetPatches,
+  resolvePresetsEnvOptions,
   selectStandaloneRuntime,
+  shouldApplyPresetOverlay,
 } from '../lib/dsh-runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PKG_ROOT = resolve(__dirname, '..')
 
 function parseArgs(argv) {
+  const presetEnv = resolvePresetsEnvOptions(process.env)
   const opts = {
     runtime: process.env.DSH_ACP_IDEA_RUNTIME || 'auto',
     profile: process.env.DSH_ACP_IDEA_PROFILE || 'acp',
@@ -48,6 +53,8 @@ function parseArgs(argv) {
     permissionMode: process.env.DSH_ACP_IDEA_PERMISSION_MODE || '',
     endpointPath: process.env.DSH_ACP_IDEA_ENDPOINT || '',
     traceLog: process.env.DSH_ACP_IDEA_TRACE_LOG || '',
+    presets: presetEnv.presets,
+    defaultPreset: presetEnv.defaultPreset,
     extraPatches: [],
     help: false,
   }
@@ -71,6 +78,11 @@ function parseArgs(argv) {
       opts.endpointPath = argv[++i]
     } else if (arg === '--trace' && argv[i + 1]) {
       opts.traceLog = argv[++i]
+    } else if (arg === '--presets') {
+      opts.presets = true
+    } else if (arg === '--default-preset' && argv[i + 1]) {
+      opts.defaultPreset = argv[++i]
+      opts.presets = true
     } else if (arg === '--patch' && argv[i + 1]) {
       opts.extraPatches.push(resolve(argv[++i]))
     }
@@ -399,6 +411,8 @@ if (opts.help) {
       '  --permission-mode <preset>  Default permission mode for new sessions: read-only |',
       '                             workspace-write | danger-full-access | auto (default: inherit DSH Desktop)',
       '  --endpoint <path>   Custom Desktop bridge endpoint.json path',
+      '  --presets           Enable Agent Presets (standard/chat/ptc/minimal/cordis) in cli/desktop mode',
+      '  --default-preset <id>  Default Agent Preset when --presets is enabled (default: standard)',
       '  --patch <path>      Extra Cordis patch overlay (repeatable)',
       '  --trace <file>      Log bidirectional JSON-RPC frames to a file for debugging',
       '  -h, --help          Show this help',
@@ -530,6 +544,40 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
     spawnExe = process.execPath
     spawnArgs = [selected.dshBin, '--profile', opts.profile, '--patch', patchPath]
     if (selected.dshPkgJson) spawnEnv.DSH_PACKAGE_JSON = selected.dshPkgJson
+  }
+
+  if (opts.presets) {
+    const shippedPresets = findDshWebAppPresetPatches(selected)
+    const decision = shouldApplyPresetOverlay({
+      profile: opts.profile,
+      shippedPresets,
+      extraPatches: opts.extraPatches,
+    })
+    if (!decision.apply) {
+      if (decision.reason === 'profile-already-owns-presets') {
+        process.stderr.write(
+          `dsh-acp-idea: --presets ignored for --profile ${opts.profile} (profile already manages Agent Presets).\n`,
+        )
+      } else {
+        process.stderr.write(
+          'dsh-acp-idea: --presets enabled, but no shipped @deepseek-ai/dsh-web-app/presets/*.patch.yml files were found and no --patch overrides were provided; keeping host tools enabled.\n',
+        )
+      }
+    } else {
+      const presetOverlayPath = writeLocalPatchFile(
+        buildPresetOverlayYaml({ defaultPreset: opts.defaultPreset || 'standard' }),
+      )
+      spawnArgs.push('--patch', presetOverlayPath)
+      if (shippedPresets.length === 0) {
+        process.stderr.write(
+          'dsh-acp-idea: --presets enabled, but no shipped @deepseek-ai/dsh-web-app/presets/*.patch.yml files were found; relying on --patch preset declarations.\n',
+        )
+      } else {
+        for (const presetPatch of shippedPresets) {
+          spawnArgs.push('--patch', presetPatch)
+        }
+      }
+    }
   }
 
   for (const extra of opts.extraPatches) {

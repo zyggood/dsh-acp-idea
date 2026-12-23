@@ -48,7 +48,7 @@ dsh web
 
 Use the built-in `acp` profile when you want IDEA to spawn `dsh --profile acp` on demand over stdio without keeping Desktop or `dsh web` running.
 
-> Note: The `acp` profile disables `agent-preset-registry` by default and mounts base tools directly (no Agent Preset selector in IDEA). Use **Desktop** or **DSH Web CLI (`dsh web`)** if you need the Agent Preset selector.
+> Note: The `acp` profile disables `agent-preset-registry` by default and mounts base tools directly. Pass `--presets` (or `--default-preset <id>`) to enable the Agent Preset selector in standalone `cli`/`desktop` mode, or use **Desktop** / **DSH Web CLI (`dsh web`)**.
 
 ```bash
 # Install into the `acp` profile
@@ -73,6 +73,9 @@ node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime 
 
 # Standalone CLI install (`acp` profile): spawn `dsh --profile acp` on demand over stdio
 node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
+
+# Standalone CLI install (`acp` profile) with Agent Presets enabled
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli --presets
 ```
 
 ### Customizing Standalone `acp` Mode in `~/.jetbrains/acp.json` (`args` & `--patch`)
@@ -92,6 +95,7 @@ In standalone CLI (`acp`) mode, you can customize behavior directly via `args` i
         "--model", "deepseek-v4-flash",
         "--permission-mode", "workspace-write",
         "--mask-dsh-tools", "off",
+        "--presets",
         "--patch", "/path/to/custom-override.yml"
       ],
       "env": {
@@ -109,6 +113,7 @@ Supported flags for standalone `acp` mode:
 - `--provider <id>` / `--model <id>`: default LLM provider and model for new sessions.
 - `--permission-mode <preset>`: default permission mode for new sessions (`read-only` | `workspace-write` | `danger-full-access` | `auto`).
 - `--mask-dsh-tools <mode>`: mask overlapping DSH built-in tools when IDEA MCP is active (`off` | `file-io` | `file-and-search`).
+- `--presets` / `--default-preset <id>`: enable Agent Presets (`standard` / `chat` / `ptc` / `minimal` / `cordis`) in standalone `cli`/`desktop` mode by applying the host/preset tool split and auto-loading shipped `@deepseek-ai/dsh-web-app/presets/*.patch.yml` declarations (default preset: `standard`). Supports `DSH_ACP_IDEA_PRESETS` / `DSH_ACP_IDEA_DEFAULT_PRESET` env vars, discovers presets from both npm CLI installs and Desktop `app.asar` archives, and fails open (keeping host tools enabled) if no preset declarations are found.
 - `--patch <path>`: extra Cordis patch YAML overlay applied after the profile layer (repeatable) to customize providers/models, system prompt, plugin toggles, or tools.
 - `--trace <file>`: optional path to log bidirectional JSON-RPC frames for debugging.
 

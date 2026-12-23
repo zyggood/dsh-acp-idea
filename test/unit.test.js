@@ -23,12 +23,17 @@ import {
   writeShutdownFile,
 } from '../lib/desktop-bridge.js'
 import {
+  HOST_TOOL_IDS_FOR_PRESETS,
   MIN_NODE_MAJOR,
+  buildPresetOverlayYaml,
   detectDesktopUpdateInProgress,
   evaluateStandaloneFallbackPolicy,
+  findDshWebAppPresetPatches,
   parseInstallerVersion,
   parseNodeMajor,
   readDesktopDefaultModel,
+  resolvePresetsEnvOptions,
+  shouldApplyPresetOverlay,
   readInstalledDesktopVersion,
   requireDshModuleSync,
   resolveNodeBinary,
@@ -2735,6 +2740,197 @@ describe('agent teams toggle (ACP configOptions, /team, & live sync)', () => {
     assert.equal(
       notifications[0].update.configOptions.find((o) => o.id === TEAM_CONFIG_ID).currentValue,
       'off',
+    )
+  })
+})
+
+describe('standalone CLI presets overlay', () => {
+  it('buildPresetOverlayYaml disables host tools, inserts cordis-host-runner, and enables agent-preset-registry', () => {
+    const yaml = buildPresetOverlayYaml({ defaultPreset: 'ptc' })
+    for (const id of HOST_TOOL_IDS_FOR_PRESETS) {
+      assert.ok(yaml.includes(`- id: ${id}\n  disabled: true`), `expected host tool ${id} to be disabled`)
+    }
+    assert.ok(yaml.includes("- id: cordis-host-runner\n      name: '@deepseek-ai/dsh-cordis-host-runner'"))
+    assert.ok(yaml.includes('- id: agent-preset-registry\n  disabled: false\n  config:\n    default: "ptc"'))
+  })
+
+  it('findDshWebAppPresetPatches reads ordered presets/*.patch.yml from @deepseek-ai/dsh-web-app manifest', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-presets-test-'))
+    try {
+      const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')
+      const webAppDir = join(dshDir, 'node_modules', '@deepseek-ai', 'dsh-web-app')
+      const presetsDir = join(webAppDir, 'presets')
+      mkdirSync(presetsDir, { recursive: true })
+      writeFileSync(join(dshDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh' }))
+      writeFileSync(join(presetsDir, 'standard.patch.yml'), '[]\n')
+      writeFileSync(join(presetsDir, 'minimal.patch.yml'), '[]\n')
+      writeFileSync(
+        join(webAppDir, 'package.json'),
+        JSON.stringify({
+          name: '@deepseek-ai/dsh-web-app',
+          dsh: {
+            bundle: {
+              patch: [
+                './cordis.patch.yml',
+                './presets/standard.patch.yml',
+                './presets/minimal.patch.yml',
+                './presets/missing.patch.yml',
+              ],
+            },
+          },
+        }),
+      )
+      const found = findDshWebAppPresetPatches({ dshPkgJson: join(dshDir, 'package.json') })
+      assert.deepEqual(found, [join(presetsDir, 'standard.patch.yml'), join(presetsDir, 'minimal.patch.yml')])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('findDshWebAppPresetPatches returns empty array when runtime has no dsh-web-app', () => {
+    assert.deepEqual(findDshWebAppPresetPatches(undefined), [])
+    assert.deepEqual(findDshWebAppPresetPatches({ dshPkgJson: join(tmpdir(), 'nonexistent-dsh', 'package.json') }), [])
+  })
+
+  it('findDshWebAppPresetPatches falls back to sorted directory scan when manifest omits dsh.bundle.patch', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-presets-scan-'))
+    try {
+      const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')
+      const webAppDir = join(dshDir, 'node_modules', '@deepseek-ai', 'dsh-web-app')
+      const presetsDir = join(webAppDir, 'presets')
+      mkdirSync(presetsDir, { recursive: true })
+      writeFileSync(join(dshDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh' }))
+      writeFileSync(join(webAppDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-web-app' }))
+      writeFileSync(join(presetsDir, 'ptc.patch.yml'), '[]\n')
+      writeFileSync(join(presetsDir, 'chat.patch.yml'), '[]\n')
+      writeFileSync(join(presetsDir, 'notes.txt'), 'ignore')
+
+      const found = findDshWebAppPresetPatches({ dshPkgJson: join(dshDir, 'package.json') })
+      assert.deepEqual(found, [join(presetsDir, 'chat.patch.yml'), join(presetsDir, 'ptc.patch.yml')])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('findDshWebAppPresetPatches reads manifest-ordered presets from a Desktop app.asar archive', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-presets-asar-'))
+    try {
+      const asarPath = join(root, 'app.asar')
+      const pkgBuf = Buffer.from(
+        JSON.stringify({
+          name: '@deepseek-ai/dsh-web-app',
+          dsh: {
+            bundle: {
+              patch: [
+                './cordis.patch.yml',
+                './presets/standard.patch.yml',
+                './presets/minimal.patch.yml',
+                './presets/missing.patch.yml',
+              ],
+            },
+          },
+        }),
+        'utf8',
+      )
+      const stdBuf = Buffer.from('[]\n', 'utf8')
+      const minBuf = Buffer.from('[]\n', 'utf8')
+      const tree = {
+        files: {
+          dsh: {
+            files: {
+              node_modules: {
+                files: {
+                  '@deepseek-ai': {
+                    files: {
+                      dsh: {
+                        files: {
+                          'package.json': { size: 0, offset: '0' },
+                        },
+                      },
+                      'dsh-web-app': {
+                        files: {
+                          'package.json': { size: pkgBuf.length, offset: '0' },
+                          presets: {
+                            files: {
+                              'standard.patch.yml': { size: stdBuf.length, offset: String(pkgBuf.length) },
+                              'minimal.patch.yml': {
+                                size: minBuf.length,
+                                offset: String(pkgBuf.length + stdBuf.length),
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+      const jsonBuf = Buffer.from(JSON.stringify(tree), 'utf8')
+      const paddedLen = Math.ceil(jsonBuf.length / 4) * 4
+      const header = Buffer.alloc(16 + paddedLen)
+      header.writeUInt32LE(4, 0)
+      header.writeUInt32LE(8 + paddedLen, 4)
+      header.writeUInt32LE(4 + paddedLen, 8)
+      header.writeUInt32LE(jsonBuf.length, 12)
+      jsonBuf.copy(header, 16)
+      writeFileSync(asarPath, Buffer.concat([header, pkgBuf, stdBuf, minBuf]))
+
+      const dshPkgJson = join(asarPath, 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+      const found = findDshWebAppPresetPatches({ desktop: { dshPkgJson } })
+      const expectedBase = join(
+        asarPath,
+        'dsh',
+        'node_modules',
+        '@deepseek-ai',
+        'dsh-web-app',
+        'presets',
+      )
+      assert.deepEqual(found, [join(expectedBase, 'standard.patch.yml'), join(expectedBase, 'minimal.patch.yml')])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('resolvePresetsEnvOptions keeps DSH_ACP_IDEA_DEFAULT_PRESET aligned with --default-preset', () => {
+    assert.deepEqual(resolvePresetsEnvOptions({}), { presets: false, defaultPreset: 'standard' })
+    assert.deepEqual(resolvePresetsEnvOptions({ DSH_ACP_IDEA_PRESETS: '1' }), {
+      presets: true,
+      defaultPreset: 'standard',
+    })
+    assert.deepEqual(resolvePresetsEnvOptions({ DSH_ACP_IDEA_DEFAULT_PRESET: 'ptc' }), {
+      presets: true,
+      defaultPreset: 'ptc',
+    })
+    assert.deepEqual(
+      resolvePresetsEnvOptions({ DSH_ACP_IDEA_PRESETS: '0', DSH_ACP_IDEA_DEFAULT_PRESET: 'ptc' }),
+      { presets: false, defaultPreset: 'ptc' },
+    )
+  })
+
+  it('shouldApplyPresetOverlay skips web/desktop profiles and fails open when no presets exist', () => {
+    assert.deepEqual(
+      shouldApplyPresetOverlay({ profile: 'web', shippedPresets: ['/a.yml'] }),
+      { apply: false, reason: 'profile-already-owns-presets' },
+    )
+    assert.deepEqual(
+      shouldApplyPresetOverlay({ profile: 'desktop', shippedPresets: ['/a.yml'] }),
+      { apply: false, reason: 'profile-already-owns-presets' },
+    )
+    assert.deepEqual(
+      shouldApplyPresetOverlay({ profile: 'acp', shippedPresets: [], extraPatches: [] }),
+      { apply: false, reason: 'no-presets-found' },
+    )
+    assert.deepEqual(
+      shouldApplyPresetOverlay({ profile: 'acp', shippedPresets: ['/a.yml'], extraPatches: [] }),
+      { apply: true },
+    )
+    assert.deepEqual(
+      shouldApplyPresetOverlay({ profile: 'acp', shippedPresets: [], extraPatches: ['/custom.yml'] }),
+      { apply: true },
     )
   })
 })

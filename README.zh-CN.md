@@ -61,7 +61,7 @@ dsh web
 
 当你不想常驻运行 Desktop 或 `dsh web`、希望由 IDEA 按需通过 stdio 拉起 `dsh --profile acp` 时，可以使用内置 `acp` profile。
 
-> 说明：`acp` profile 默认禁用 `agent-preset-registry`，直接平铺挂载基础工具（IDEA 中不会出现 Preset 预设下拉框）。如果需要预设选择，请使用 **DSH Desktop** 或 **DSH Web CLI（`dsh web`）**。
+> 说明：`acp` profile 默认禁用 `agent-preset-registry`，直接平铺挂载基础工具。在独立 `cli`/`desktop` 模式下传入 `--presets`（或 `--default-preset <id>`）即可开启 Agent Preset 预设选择，或直接使用 **DSH Desktop** / **DSH Web CLI（`dsh web`）**。
 
 ```bash
 # 安装到 acp profile
@@ -88,6 +88,9 @@ node ~/.dsh/profiles/web/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime 
 
 # 独立 CLI 安装路径（acp profile）：由 IDEA 按需拉起 `dsh --profile acp`
 node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli
+
+# 独立 CLI 安装路径（acp profile）并启用 Agent 预设
+node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime cli --presets
 ```
 
 ### 在 `~/.jetbrains/acp.json` 中自定义 `acp` 模式（内置参数与 `--patch`）
@@ -107,6 +110,7 @@ node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime 
         "--model", "deepseek-v4-flash",
         "--permission-mode", "workspace-write",
         "--mask-dsh-tools", "off",
+        "--presets",
         "--patch", "/path/to/custom-override.yml"
       ],
       "env": {
@@ -124,10 +128,11 @@ node ~/.dsh/profiles/acp/node_modules/dsh-acp-idea/bin/setup-idea.mjs --runtime 
 - `--provider <id>` / `--model <id>`：新会话的默认 LLM Provider 与模型。
 - `--permission-mode <preset>`：新会话的默认权限模式（`read-only` | `workspace-write` | `danger-full-access` | `auto`）。
 - `--mask-dsh-tools <mode>`：IDEA MCP 就绪时屏蔽重叠的 DSH 内置工具（`off` | `file-io` | `file-and-search`）。
+- `--presets` / `--default-preset <id>`：在独立 `cli`/`desktop` 模式下启用 Agent 预设（`standard` / `chat` / `ptc` / `minimal` / `cordis`），自动完成 host/preset 工具拆分并加载 `@deepseek-ai/dsh-web-app/presets/*.patch.yml`（默认 `standard`）。支持 `DSH_ACP_IDEA_PRESETS` / `DSH_ACP_IDEA_DEFAULT_PRESET` 环境变量，兼容 npm CLI 与 Desktop `app.asar` 自动发现；未找到预设声明且未提供 `--patch` 时自动 fail-open 保留宿主工具。
 - `--patch <path>`：在 profile 配置层之上叠加额外 Cordis YAML 补丁（可重复传入），用于自定义 Provider/模型、系统提示词、插件开关或工具增减。
 - `--trace <file>`：可选，双向记录 JSON-RPC 协议帧便于联调排障。
 
-常用参数：
+更多 `setup-idea.mjs` 示例：
 
 ```bash
 # 指定运行时模式：auto（默认，优先连活 Desktop/Web 桥接）| bridge（专连环回桥接）
