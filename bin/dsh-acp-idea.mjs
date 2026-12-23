@@ -80,6 +80,8 @@ function parseArgs(argv) {
       opts.traceLog = argv[++i]
     } else if (arg === '--presets') {
       opts.presets = true
+    } else if (arg === '--no-presets') {
+      opts.presets = false
     } else if (arg === '--default-preset' && argv[i + 1]) {
       opts.defaultPreset = argv[++i]
       opts.presets = true
@@ -412,6 +414,7 @@ if (opts.help) {
       '                             workspace-write | danger-full-access | auto (default: inherit DSH Desktop)',
       '  --endpoint <path>   Custom Desktop bridge endpoint.json path',
       '  --presets           Enable Agent Presets (standard/chat/ptc/minimal/cordis) in cli/desktop mode',
+      '  --no-presets        Disable Agent Presets even if enabled by env/wrapper',
       '  --default-preset <id>  Default Agent Preset when --presets is enabled (default: standard)',
       '  --patch <path>      Extra Cordis patch overlay (repeatable)',
       '  --trace <file>      Log bidirectional JSON-RPC frames to a file for debugging',

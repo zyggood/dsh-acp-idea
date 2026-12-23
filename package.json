@@ -24,6 +24,7 @@
   },
   "exports": {
     ".": "./index.js",
+    "./bin/dsh-acp-idea.mjs": "./bin/dsh-acp-idea.mjs",
     "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"

@@ -10,11 +10,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import {
   clearShutdownFile,
   readEndpointFile,
@@ -32,6 +34,7 @@ import {
   parseInstallerVersion,
   parseNodeMajor,
   readDesktopDefaultModel,
+  resolveCoInstalledDshPackageJson,
   resolvePresetsEnvOptions,
   shouldApplyPresetOverlay,
   readInstalledDesktopVersion,
@@ -2932,5 +2935,36 @@ describe('standalone CLI presets overlay', () => {
       shouldApplyPresetOverlay({ profile: 'acp', shippedPresets: [], extraPatches: ['/custom.yml'] }),
       { apply: true },
     )
+  })
+})
+
+describe('co-installed DSH resolution & npx CLI wrapper', () => {
+  it('resolveCoInstalledDshPackageJson finds sibling @deepseek-ai/dsh and returns undefined when absent', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-acp-idea-coinstall-'))
+    try {
+      const pluginLib = join(root, 'node_modules', 'dsh-acp-idea', 'lib', 'dsh-runtime.js')
+      mkdirSync(join(root, 'node_modules', 'dsh-acp-idea', 'lib'), { recursive: true })
+      writeFileSync(pluginLib, '')
+
+      assert.equal(resolveCoInstalledDshPackageJson(pathToFileURL(pluginLib)), undefined)
+
+      const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')
+      mkdirSync(join(dshDir, 'lib'), { recursive: true })
+      const dshPkgJson = join(dshDir, 'package.json')
+      writeFileSync(dshPkgJson, JSON.stringify({ name: '@deepseek-ai/dsh' }))
+      writeFileSync(join(dshDir, 'lib', 'bin.js'), '')
+
+      assert.equal(resolveCoInstalledDshPackageJson(pathToFileURL(pluginLib)), dshPkgJson)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('packages/cli/bin/cli.mjs --help delegates to launcher and advertises --presets / --no-presets', () => {
+    const wrapperPath = resolve(import.meta.dirname, '..', 'packages', 'cli', 'bin', 'cli.mjs')
+    const res = spawnSync(process.execPath, [wrapperPath, '--help'], { encoding: 'utf8' })
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`)
+    assert.ok(res.stderr.includes('--presets'), 'expected --presets in help output')
+    assert.ok(res.stderr.includes('--no-presets'), 'expected --no-presets in help output')
   })
 })
