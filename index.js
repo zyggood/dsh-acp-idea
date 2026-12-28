@@ -51,8 +51,9 @@ import { IdeaAcpSession } from './lib/session.js'
 
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
-const AGENT_TITLE = 'DeepSeek Harness (IDEA)'
-const AGENT_VERSION = '0.1.14'
+const AGENT_TITLE_BRIDGE = 'DeepSeek Harness (IDEA · Bridge)'
+const AGENT_TITLE_STANDALONE = 'DeepSeek Harness (IDEA · Standalone)'
+const AGENT_VERSION = '0.1.15'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
@@ -220,6 +221,8 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
   const { PROTOCOL_VERSION, RequestError, agent: createAgentRouter, AgentSideConnection, methods } = deps.acp
   const { brandString } = deps.brand
   const { errorChain } = deps.llm
+  const isDesktopBridge = Boolean(bridgeMeta.isDesktopBridge)
+  const runtimeMode = isDesktopBridge ? 'bridge' : 'standalone'
   const clientEnv = bridgeMeta.clientEnv ?? {}
   /** Shared across all connections of this bridge so `session/load` can hand off cleanly. */
   const bridgeRegistry = bridgeMeta.bridgeRegistry ?? new Map()
@@ -508,6 +511,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
         clientEnv,
         maskConfig,
         fallbackSelection: initialSelectionFor(route),
+        runtimeMode,
         notify,
       })
     } catch (error) {
@@ -605,6 +609,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
             maskConfig,
             agentOptions: agentOptionsFor(route),
             fallbackSelection: initialSelectionFor(route),
+            runtimeMode,
             signal,
             notify,
           })
@@ -668,20 +673,20 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
       // `dsh-deepseek-account` mounts asynchronously behind `credentials` (chokidar init).
       // Wait briefly in real DSH compositions so `initialize` advertises `deepseek-account`
       // (`type: "agent"`) without stalling mock tests or DSH 0.2.x runtimes.
-      if (!ctx.get?.('deepseekAccount')?.startSignIn && (ctx.get?.('loader') || ctx.get?.('profileContext'))) {
+      if (!isDesktopBridge && !ctx.get?.('deepseekAccount')?.startSignIn && (ctx.get?.('loader') || ctx.get?.('profileContext'))) {
         const deadline = Date.now() + 4000
         while (!closed && !ctx.get?.('deepseekAccount')?.startSignIn && Date.now() < deadline) {
           await new Promise((res) => setTimeout(res, 100))
         }
       }
-      const authMethods = buildAuthMethods(params, { ctx })
+      const authMethods = isDesktopBridge ? [] : buildAuthMethods(params, { ctx })
       clientSupportsAuth = authMethods.length > 0
       hasAgentAuth = authMethods.some((m) => m.type === 'agent')
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: {
           name: AGENT_NAME,
-          title: AGENT_TITLE,
+          title: isDesktopBridge ? AGENT_TITLE_BRIDGE : AGENT_TITLE_STANDALONE,
           version: AGENT_VERSION,
         },
         agentCapabilities: {
@@ -747,6 +752,7 @@ function attachAcpConnection(ctx, deps, config, stream, bridgeMeta = {}) {
           maskConfig,
           agentOptions: agentOptionsFor(route),
           fallbackSelection: initialSelectionFor(route),
+          runtimeMode,
           signal,
           notify,
         })
@@ -1037,7 +1043,9 @@ export function apply(ctx, rawConfig = {}) {
 
   // 1. Explicit test stream
   if (config.stream) {
-    const handle = attachAcpConnection(ctx, deps, config, config.stream)
+    const handle = attachAcpConnection(ctx, deps, config, config.stream, {
+      isDesktopBridge: config.transport === 'desktop-bridge',
+    })
     ctx.effect(() => handle.quiesce, 'acp-idea.stream')
     return
   }
@@ -1064,7 +1072,7 @@ export function apply(ctx, rawConfig = {}) {
     logger: ctx.logger,
     ndJsonStream,
     onConnection: (stream, meta) =>
-      attachAcpConnection(ctx, deps, config, stream, { ...meta, bridgeRegistry, activatingPromises }),
+      attachAcpConnection(ctx, deps, config, stream, { ...meta, bridgeRegistry, activatingPromises, isDesktopBridge: true }),
   })
   ctx.effect(() => bridge.close, 'acp-idea.desktop-bridge')
 }
