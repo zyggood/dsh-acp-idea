@@ -970,6 +970,123 @@ describe('desktop loopback ACP bridge', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('seamlessly hands off initialize to a Desktop bridge that comes online during standalone fallback boot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-acp-handoff-test-'))
+    const endpointPath = join(dir, 'endpoint.json')
+    const fakeDshBin = join(dir, 'slow-dsh.mjs')
+    writeFileSync(
+      fakeDshBin,
+      [
+        '// Simulates a slow standalone DSH boot that has not answered initialize yet.',
+        'process.stdin.resume()',
+        'const timer = setTimeout(() => process.exit(0), 10000)',
+        'process.stdin.on("end", () => { clearTimeout(timer); process.exit(0) })',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const { spawn } = await import('node:child_process')
+    const acp = requireDshModuleSync('@agentclientprotocol/sdk')
+    const launcherPath = resolve(import.meta.dirname, '..', 'bin', 'dsh-acp-idea.mjs')
+    const child = spawn(
+      process.execPath,
+      [launcherPath, '--runtime', 'auto', '--endpoint', endpointPath],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          DSH_HOME: dir,
+          DSH_BIN: fakeDshBin,
+          DSH_ACP_IDEA_BRIDGE_WATCH_MS: '100',
+        },
+      },
+    )
+
+    let bridge
+    let stderr = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (c) => {
+      stderr += c
+    })
+
+    try {
+      const initReplyPromise = new Promise((resolveReply, rejectReply) => {
+        let outBuf = ''
+        const timer = setTimeout(() => rejectReply(new Error(`timed out waiting for initialize reply; stderr=${stderr}`)), 6000)
+        child.stdout.setEncoding('utf8')
+        child.stdout.on('data', (chunk) => {
+          outBuf += chunk
+          let nl
+          while ((nl = outBuf.indexOf('\n')) !== -1) {
+            const line = outBuf.slice(0, nl).trim()
+            outBuf = outBuf.slice(nl + 1)
+            if (!line) continue
+            const msg = JSON.parse(line)
+            if (msg.id === 1 && msg.result) {
+              clearTimeout(timer)
+              resolveReply(msg.result)
+              return
+            }
+          }
+        })
+        child.once('exit', (code) => {
+          clearTimeout(timer)
+          rejectReply(new Error(`launcher exited prematurely with code ${code}; stderr=${stderr}`))
+        })
+      })
+
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: acp.PROTOCOL_VERSION,
+            clientCapabilities: {},
+            clientInfo: { name: 'idea-handoff-test', version: '1.0.0' },
+          },
+        })}\n`,
+      )
+
+      await new Promise((r) => setTimeout(r, 200))
+      bridge = startDesktopAcpBridge({
+        endpointPath,
+        ndJsonStream: acp.ndJsonStream,
+        onConnection: (stream) => {
+          const conn = acp
+            .agent({ name: 'deepseek-harness-idea' })
+            .onRequest(acp.methods.agent.initialize, async () => ({
+              protocolVersion: acp.PROTOCOL_VERSION,
+              agentInfo: {
+                name: 'deepseek-harness-idea',
+                title: 'DeepSeek Harness (IDEA · Bridge)',
+                version: '0.1.15',
+              },
+              agentCapabilities: { loadSession: true },
+              authMethods: [],
+            }))
+            .connect(stream)
+          return { closed: conn.closed, quiesce: async () => {} }
+        },
+      })
+      await bridge.ready
+
+      const initResult = await initReplyPromise
+      assert.equal(initResult.agentInfo.name, 'deepseek-harness-idea')
+      assert.equal(initResult.agentInfo.title, 'DeepSeek Harness (IDEA · Bridge)')
+
+      const exitCode = await new Promise((resolveExit) => {
+        child.once('exit', (code) => resolveExit(code))
+        child.stdin.end()
+      })
+      assert.equal(exitCode, 0)
+    } finally {
+      if (child.exitCode === null) child.kill()
+      if (bridge) await bridge.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('mcp fail-soft mounting (IDE built-in MCP resilience)', () => {

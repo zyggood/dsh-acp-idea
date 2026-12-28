@@ -611,7 +611,11 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   }
 
   const fallbackStartedAt = Date.now()
-  const inflightPrompts = new Set()
+  const inflightRequests = new Set()
+  const preResponseStdinChunks = []
+  let receivedFirstResponse = false
+  let stdinEnded = Boolean(earlyInput.ended)
+  let handedOffToBridge = false
   let recyclingToBridge = false
   let shuttingDownCleanly = false
 
@@ -637,6 +641,10 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
 
   let inBuf = ''
   const forwardStdinToChild = (chunk) => {
+    if (handedOffToBridge) return
+    if (!receivedFirstResponse) {
+      preResponseStdinChunks.push(chunk)
+    }
     inBuf += chunk
     let nl
     while ((nl = inBuf.indexOf('\n')) !== -1) {
@@ -647,8 +655,8 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
       if (opts.runtime === 'auto') {
         try {
           const parsed = JSON.parse(line)
-          if (parsed?.method === 'session/prompt' && parsed.id !== undefined) {
-            inflightPrompts.add(String(parsed.id))
+          if (typeof parsed?.method === 'string' && parsed.id !== undefined) {
+            inflightRequests.add(String(parsed.id))
           }
         } catch {
           // ignore non-JSON input
@@ -667,7 +675,10 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   process.stdin.setEncoding('utf8')
   process.stdin.on('data', forwardStdinToChild)
   const endChildOnStdin = () => {
-    terminateChildCleanly(3000)
+    stdinEnded = true
+    if (!handedOffToBridge) {
+      terminateChildCleanly(3000)
+    }
   }
   process.stdin.on('end', endChildOnStdin)
   process.stdin.on('close', endChildOnStdin)
@@ -678,6 +689,7 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
   let outBuf = ''
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk) => {
+    if (handedOffToBridge) return
     outBuf += chunk
     let nl
     while ((nl = outBuf.indexOf('\n')) !== -1) {
@@ -685,12 +697,16 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
       outBuf = outBuf.slice(nl + 1)
       if (line.length === 0) continue
       if (isJsonRpcLine(line)) {
+        if (!receivedFirstResponse) {
+          receivedFirstResponse = true
+          preResponseStdinChunks.length = 0
+        }
         trace('DSH->IDEA', line)
-        if (opts.runtime === 'auto' && inflightPrompts.size > 0) {
+        if (opts.runtime === 'auto' && inflightRequests.size > 0) {
           try {
             const parsed = JSON.parse(line)
             if (parsed?.id !== undefined && ('result' in parsed || 'error' in parsed)) {
-              inflightPrompts.delete(String(parsed.id))
+              inflightRequests.delete(String(parsed.id))
             }
           } catch {
             // ignore
@@ -704,10 +720,22 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
     }
   })
 
+  const forwardSigint = () => {
+    if (!child.killed) child.kill('SIGINT')
+  }
+  const forwardSigterm = () => {
+    if (!child.killed) child.kill('SIGTERM')
+  }
+  process.on('SIGINT', forwardSigint)
+  process.on('SIGTERM', forwardSigterm)
+
   // Watch for either:
   // 1. A DSH Desktop update/installer starting while we hold `DeepSeek Harness.exe` open
   //    (release immediately so Windows NSIS MoveFileExW never fails with err 5/32), or
   // 2. A freshly started Desktop bridge coming online in `auto` mode so IDEA reconnects.
+  //    If `initialize` (first RPC response) has not arrived yet, seamlessly hand off the
+  //    buffered stdin frames to the live Desktop bridge instead of exiting during initialize.
+  const bridgeWatchMs = Math.max(50, parsePositiveMs(process.env.DSH_ACP_IDEA_BRIDGE_WATCH_MS, 2000))
   let bridgeWatchTimer
   if (opts.runtime === 'auto' || selected.kind === 'desktop') {
     bridgeWatchTimer = setInterval(async () => {
@@ -715,7 +743,7 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
 
       if (selected.kind === 'desktop') {
         const upd = detectDesktopUpdateInProgress()
-        if (upd.updating && (upd.reason === 'directory-swap' || inflightPrompts.size === 0)) {
+        if (upd.updating && (upd.reason === 'directory-swap' || inflightRequests.size === 0)) {
           recyclingToBridge = true
           clearInterval(bridgeWatchTimer)
           trace('UPDATE-RELEASE', `detected DSH Desktop update (${upd.reason}); releasing DeepSeek Harness.exe`)
@@ -727,13 +755,42 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
         }
       }
 
-      if (opts.runtime !== 'auto' || inflightPrompts.size > 0) return
+      if (opts.runtime !== 'auto') return
       const ep = readEndpointFile(opts.endpointPath || undefined)
       if (!ep?.startedAt) return
       const epStartedMs = Date.parse(ep.startedAt)
       if (!Number.isFinite(epStartedMs) || epStartedMs <= fallbackStartedAt) return
+
+      if (!receivedFirstResponse) {
+        const connected = await tryConnectDesktopBridge(opts.endpointPath)
+        if (!connected) return
+        if (recyclingToBridge || receivedFirstResponse) {
+          connected.socket.destroy()
+          return
+        }
+        recyclingToBridge = true
+        handedOffToBridge = true
+        clearInterval(bridgeWatchTimer)
+        process.stdin.removeListener('data', forwardStdinToChild)
+        process.stdin.removeListener('end', endChildOnStdin)
+        process.stdin.removeListener('close', endChildOnStdin)
+        process.removeListener('SIGINT', forwardSigint)
+        process.removeListener('SIGTERM', forwardSigterm)
+        terminateChildCleanly(1000)
+        trace(
+          'BRIDGE',
+          `live DSH Desktop bridge came online (PID ${connected.endpoint.pid} on ${connected.endpoint.host}:${connected.endpoint.port}); seamlessly handing off before initialize completed`,
+        )
+        runBridgeProxy(connected, trace, Boolean(opts.traceLog), {
+          chunks: preResponseStdinChunks.splice(0),
+          ended: stdinEnded,
+        })
+        return
+      }
+
+      if (inflightRequests.size > 0) return
       const reachable = await probeTcpReachable(ep.host, ep.port)
-      if (!reachable || recyclingToBridge || inflightPrompts.size > 0) return
+      if (!reachable || recyclingToBridge || inflightRequests.size > 0) return
       recyclingToBridge = true
       clearInterval(bridgeWatchTimer)
       trace(
@@ -744,12 +801,13 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
         'dsh-acp-idea: live DSH Desktop bridge came online; exiting standalone fallback so IDE reconnects to Desktop.\n',
       )
       terminateChildCleanly(2000)
-    }, 2000)
+    }, bridgeWatchMs)
     bridgeWatchTimer.unref?.()
   }
 
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk) => {
+    if (handedOffToBridge) return
     if (opts.traceLog) {
       for (const line of chunk.split(/\r?\n/)) {
         if (line.length > 0) trace('STDERR', line)
@@ -758,19 +816,18 @@ function spawnStandaloneSubprocess(selected, earlyInput = { chunks: [], ended: f
     process.stderr.write(chunk)
   })
 
-  const forwardSignal = (sig) => {
-    if (!child.killed) child.kill(sig)
-  }
-  process.on('SIGINT', () => forwardSignal('SIGINT'))
-  process.on('SIGTERM', () => forwardSignal('SIGTERM'))
-
   child.on('error', (error) => {
+    if (handedOffToBridge) {
+      if (bridgeWatchTimer) clearInterval(bridgeWatchTimer)
+      return
+    }
     process.stderr.write(`dsh-acp-idea: failed to spawn dsh: ${error.message}\n`)
     process.exit(1)
   })
 
   child.on('exit', (code, signal) => {
     if (bridgeWatchTimer) clearInterval(bridgeWatchTimer)
+    if (handedOffToBridge) return
     if (outBuf.trim().length > 0 && isJsonRpcLine(outBuf)) {
       process.stdout.write(`${outBuf.trim()}\n`)
     }

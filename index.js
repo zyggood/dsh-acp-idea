@@ -53,7 +53,7 @@ const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
 const AGENT_NAME = 'deepseek-harness-idea'
 const AGENT_TITLE_BRIDGE = 'DeepSeek Harness (IDEA · Bridge)'
 const AGENT_TITLE_STANDALONE = 'DeepSeek Harness (IDEA · Standalone)'
-const AGENT_VERSION = '0.1.15'
+const AGENT_VERSION = '0.1.16'
 
 /** Stable Cordis plugin name. */
 export const name = 'acp-idea'
