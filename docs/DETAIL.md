@@ -17,10 +17,11 @@ English | [中文](DETAIL.zh-CN.md)
   - IDEA `AIR_CLI_*` / `IJ_*` env & `PATH` forwarding plus fail-soft MCP mounting for `jetbrains_air_ide`
   - **Adaptive IDEA MCP & Optional Overlapping Tool Masking (`maskDshTools`)**: Configure in DSH Desktop Plugin Settings (`off` / `file-io` / `file-and-search`) to mask overlapping DSH local tools (`read`, `edit`, `write`, `apply_patch`, and optionally `glob`, `grep`) only when `jetbrains_air_ide` is active (automatic fail-open), and automatically adapt prompt guidance for IDEA's `router-only` (`execute_tool`), `direct`, and `hybrid` MCP tool layouts
 
-## Settings (`maskDshTools` & `defaultPermissionMode`)
+## Settings (`maskDshTools`, `defaultPermissionMode` & `autoCreateWorkspace`)
 
-In DSH Desktop **Plugins -> IDEA ACP Bridge**, you can configure `maskDshTools` and `defaultPermissionMode` live (no restart required):
+In DSH Desktop **Plugins -> IDEA ACP Bridge**, you can configure `maskDshTools`, `defaultPermissionMode`, and `autoCreateWorkspace` live (no restart required):
 
+- `autoCreateWorkspace` (default `false`): Automatically create a DSH Workspace for the IDEA project directory (`workspaceRegistry.create`) when none exists yet so sessions group under the project instead of Ungrouped.
 - `defaultPermissionMode`: Default permission mode for newly created IDEA sessions (`""` inherits the DSH Desktop default; or choose `read-only` / `workspace-write` / `danger-full-access` / `auto`; also configurable via CLI `--permission-mode <preset>`).
 - `maskDshTools`:
   - `off` (default): Keep all DSH built-in tools.

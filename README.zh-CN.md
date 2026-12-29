@@ -17,7 +17,7 @@
 - **回答里的本机图片可直接显示**：Markdown 图片指向本地文件（`![截图](<C:\tmp\a.png>)`）时，实时流与 `session/load` 回放都会投影成 `file:` URL，因为 IDEA 的 Swing 渲染器无法加载裸 Windows 路径；DSH Desktop 端仍使用它自己的投影。
 - **干净的会话生命周期与工作区归组**：
   - 完整支持 `session/list`（带标题 `title` 与 `updatedAt`，自动过滤 0 消息空白会话）、`session/load`（历史回放 + 支持活跃会话无缝复用/跨连接接管）、`session/resume`、`session/close` 及实时 `session_info_update`。
-  - IDEA 预创建的空白会话不会提前落盘，关闭自动清理，不再污染 Desktop 的「未分组」列表；实际发消息后若项目路径已注册为 Desktop 工作区，会自动归组到对应工作区下。
+  - IDEA 预创建的空白会话不会提前落盘，关闭自动清理，不再污染 Desktop 的「未分组」列表；实际发消息后若项目路径已注册为 Desktop 工作区，会自动归组到对应工作区下（也可在插件设置中开启「自动创建工作区」）。
 - **DSH 预设（Agent Preset）挂载与选择**：新建/恢复会话自动挂载 DSH 预设；在发出第一条消息前支持通过 ACP `configOptions`（`agent_preset`）或 `/preset` 切换预设，首轮开始后按 DSH 规则自动隐藏并锁定。
 - **智能体团队协作（`agent_team` 与 `/team`）**：将 DSH `ctx.agentTeams` 映射为 ACP `configOptions` 开关（`Off` / `On`）与 `/team [on|off]` 斜杠命令，支持对话前及对话中随时切换，并与 DSH Desktop 双向同步 `team/mode` 状态。
 - **Mode 模式切换 & 模型控制**：

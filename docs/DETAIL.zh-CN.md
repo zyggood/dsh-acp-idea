@@ -12,16 +12,17 @@
   - 复用 DSH 工具 `presentCall` / `presentResult`，输出语义 `kind`、绝对路径 `locations` 与结构化 `{ type: "diff" }` 触发 IDEA 原生 Diff 审阅
   - 完整支持 IDEA 选区/`@文件` 嵌入上下文（`embeddedContext: true`）
   - 完整历史会话管理与跨端接力：`session/list` 过滤空白幽灵会话；按轮次严格隔离流式输出、工具事件与权限审批，DSH Desktop 正在运行轮次时 IDEA 侧快速提示不串台；`session/load` 跨连接并发串行化并自动等待/附着到 Desktop 已激活或正在恢复的会话（消除 `session is already active` 竞态），关闭标签仅安全解绑不销毁 Desktop 活跃 Agent
-  - 自动归入匹配的 Desktop 工作区（`workspaceRegistry.resolveByPath`），不再堆积空会话到「未分组」
+  - 自动归入匹配的 Desktop 工作区（`workspaceRegistry.resolveByPath`）；开启 `autoCreateWorkspace` 后可在未匹配时按项目目录自动创建工作区，不再堆积会话到「未分组」
   - 支持 DSH Agent Preset 挂载与首条消息前切换（`agent_preset` + `/preset`，首轮开始后自动锁定）
   - 支持权限与执行模式切换（`Code` / `Plan` / `Read-Only` / `Full Access` / `Auto Review`），同时通过标准 ACP `configOptions`（`category: "mode"`、`session/set_config_option`）与旧版 `modes`（`session/set_mode`）暴露，支持 preset 作用域下的 `planMode` 解析与 `config_option_update` 实时同步；同时支持 Todo → ACP `plan`、斜杠命令与用户可调用 DSH Skill（`/skill-name`）自动补全及动态刷新、4 档权限弹窗与 `exit_plan_mode` 规划审批 / 单选用户提问（`ask_user_question`，支持单题及多题连续单选；以 `{ prepend: true }` 优先路由至 IDEA，Desktop 轮次自动 `next()` 回退；注：由于 ACP 协议的 `session/request_permission` 本身只支持选项点选，若是 `multiSelect: true` 多选问题仍会通过 `next()` 回退到 Desktop UI）
   - 自动透传 IDEA 注入的 `AIR_CLI_*` / `IJ_*` 环境变量与 `PATH`，并对 MCP 采用 fail-soft 挂载，兼容 `jetbrains_air_ide` 内置 MCP
   - **IDEA MCP 三态自适应 + 可选重叠工具屏蔽（`maskDshTools`）**：可在 DSH Desktop 插件设置中即时切换三档（`off` / `file-io` / `file-and-search`），仅在 `jetbrains_air_ide` 确认就绪时屏蔽与 IDEA 重叠的 DSH 本地工具（失败自动 fail-open 回退），并自动识别 IDEA 的纯路由 `execute_tool`、独立直出、混合三种工具形态注入精准提示词
 
-## 插件设置（`maskDshTools` 与 `defaultPermissionMode`）
+## 插件设置（`maskDshTools`、`defaultPermissionMode` 与 `autoCreateWorkspace`）
 
 在 DSH Desktop **插件管理 → IDEA 原生 ACP 桥接** 中可直接热修改以下设置（无需重启）：
 
+- `autoCreateWorkspace`（默认关闭）：开启后，当 IDEA 项目目录尚未对应 DSH 工作区时，自动根据项目目录创建工作区并将新会话归入其中；关闭时未匹配工作区的会话会显示在「未分组」中。
 - `defaultPermissionMode`：新建 IDEA 会话的默认权限模式（留空默认继承 DSH Desktop 设置，或可选 `read-only` / `workspace-write` / `danger-full-access` / `auto`；独立启动器也支持 `--permission-mode <preset>`）。
 - `maskDshTools`：
   - `off`（默认）：保留全部 DSH 内置工具。

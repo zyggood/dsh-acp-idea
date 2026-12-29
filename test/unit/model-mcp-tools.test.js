@@ -600,7 +600,7 @@ describe('IDEA MCP three-shape detection & 3-tier DSH tool masking', () => {
         status: 'ready',
         writable: true,
         revision: 1,
-        value: { maskDshTools: 'off', extraDenyTools: [] },
+        value: { maskDshTools: 'off', extraDenyTools: [], autoCreateWorkspace: false },
       }),
       subscribe: () => () => {},
       set: async (key, val) => {
@@ -652,13 +652,13 @@ describe('IDEA MCP three-shape detection & 3-tier DSH tool masking', () => {
     registeredSlots[0].Comp()
     cursor = 0
     const tree = registeredSlots[0].Comp()
-    const findButtons = (node, out = []) => {
+    const findButtonsByRole = (node, role, out = []) => {
       if (!node || typeof node !== 'object') return out
-      if (node.type === 'button' && node.props?.role === 'radio') out.push(node)
-      for (const child of node.children ?? []) findButtons(child, out)
+      if (node.type === 'button' && node.props?.role === role) out.push(node)
+      for (const child of node.children ?? []) findButtonsByRole(child, role, out)
       return out
     }
-    const radioButtons = findButtons(tree)
+    const radioButtons = findButtonsByRole(tree, 'radio')
     assert.equal(radioButtons.length, 3, 'should render 3 mode radio options (off / file-io / file-and-search)')
     assert.equal(radioButtons[1].props.disabled, false, 'radio button should be enabled when form is ready & writable')
     radioButtons[1].props.onClick()
@@ -666,5 +666,15 @@ describe('IDEA MCP three-shape detection & 3-tier DSH tool masking', () => {
     assert.equal(setCalls.length, 1)
     assert.equal(setCalls[0].key, 'maskDshTools')
     assert.equal(setCalls[0].val, 'file-io')
+
+    const switches = findButtonsByRole(tree, 'switch')
+    assert.equal(switches.length, 1, 'should render autoCreateWorkspace switch')
+    assert.equal(switches[0].props['aria-checked'], false)
+    assert.equal(switches[0].props.disabled, false)
+    switches[0].props.onClick()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(setCalls.length, 2)
+    assert.equal(setCalls[1].key, 'autoCreateWorkspace')
+    assert.equal(setCalls[1].val, true)
   })
 })

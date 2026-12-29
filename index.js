@@ -85,6 +85,12 @@ function createPluginConfigSchema() {
       '新建 IDEA 会话时使用的默认权限模式（留空表示继承 DSH Desktop 的默认权限模式）',
     )
 
+    const autoCreateWorkspace = applySchemaLabels(
+      Schema.boolean().default(false),
+      'Automatically create a DSH Workspace for the IDEA project directory when none exists yet (otherwise sessions without a matching workspace appear under Ungrouped)',
+      '当 IDEA 项目目录尚未对应 DSH 工作区时，自动根据项目目录创建工作区（关闭时未匹配工作区的会话会显示在「未分组」中）',
+    )
+
     return Schema.object({
       maskDshTools: typeof maskMode.volatile === 'function' ? maskMode.volatile() : maskMode,
       extraDenyTools: typeof extraDeny.volatile === 'function' ? extraDeny.volatile() : extraDeny,
@@ -92,6 +98,10 @@ function createPluginConfigSchema() {
         typeof defaultPermissionMode.volatile === 'function'
           ? defaultPermissionMode.volatile()
           : defaultPermissionMode,
+      autoCreateWorkspace:
+        typeof autoCreateWorkspace.volatile === 'function'
+          ? autoCreateWorkspace.volatile()
+          : autoCreateWorkspace,
     })
   } catch {
     return undefined
@@ -115,6 +125,7 @@ export const Config = createPluginConfigSchema()
  *   endpointPath?: string,
  *   maskDshTools?: 'off' | 'file-io' | 'file-and-search',
  *   extraDenyTools?: string[],
+ *   autoCreateWorkspace?: boolean,
  * }} [rawConfig]
  */
 export function apply(ctx, rawConfig = {}) {

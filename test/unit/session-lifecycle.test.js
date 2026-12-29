@@ -412,3 +412,139 @@ describe('approval & user-questions waterfall priority (IDEA before Desktop UI)'
     await c2s.writable.close()
   })
 })
+
+describe('Desktop workspace auto-attach & autoCreateWorkspace', () => {
+  const makeWorkspaceSession = ({ registry, getAutoCreateWorkspace, flush }) => {
+    const fakeAgent = {
+      status: 'idle',
+      session: { id: 'sess-ws-1', seq: 1, header: { cwd: '/workspace/new-project' }, snapshotEvents: () => [] },
+    }
+    const fakeCtx = {
+      get: (name) => (name === 'workspaceRegistry' ? registry : undefined),
+      sessions: { flush: flush ?? (async () => {}) },
+      logger: { warn() {} },
+    }
+    const fakeDeps = { llm: { errorChain: (e) => String(e) } }
+    return new IdeaAcpSession(
+      fakeCtx,
+      fakeDeps,
+      '/workspace/new-project',
+      { agent: fakeAgent, dispose: async () => {} },
+      {},
+      async () => {},
+      undefined,
+      { getAutoCreateWorkspace },
+    )
+  }
+
+  const flushMicrotasks = () => new Promise((r) => setTimeout(r, 15))
+
+  it('does not create a workspace when autoCreateWorkspace is false', async () => {
+    let createCalls = 0
+    let flushCalls = 0
+    const session = makeWorkspaceSession({
+      registry: {
+        resolveByPath: async () => undefined,
+        create: async () => {
+          createCalls += 1
+          return { attachSession: async () => {} }
+        },
+      },
+      getAutoCreateWorkspace: () => false,
+      flush: async () => {
+        flushCalls += 1
+      },
+    })
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 0)
+    assert.equal(flushCalls, 0)
+    assert.equal(session.workspaceAttached, false)
+  })
+
+  it('retries and auto-creates a workspace once autoCreateWorkspace is toggled on, then stops repeating', async () => {
+    let enabled = false
+    const events = []
+    let createCalls = 0
+    let attachCalls = 0
+    const session = makeWorkspaceSession({
+      registry: {
+        resolveByPath: async () => undefined,
+        create: async (path) => {
+          createCalls += 1
+          events.push(`create:${path}`)
+          return {
+            attachSession: async (sessionId) => {
+              attachCalls += 1
+              events.push(`attach:${sessionId}`)
+            },
+          }
+        },
+      },
+      getAutoCreateWorkspace: () => enabled,
+      flush: async () => {
+        events.push('flush')
+      },
+    })
+
+    // Turn 1: disabled
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 0)
+
+    // Turn 2: enabled dynamically
+    enabled = true
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 1)
+    assert.equal(attachCalls, 1)
+    assert.deepEqual(events, ['create:/workspace/new-project', 'flush', 'attach:sess-ws-1'])
+    assert.equal(session.workspaceAttached, true)
+
+    // Turn 3: already attached, should be a no-op
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 1)
+    assert.equal(attachCalls, 1)
+  })
+
+  it('attaches to an existing workspace without calling create even when autoCreateWorkspace is true', async () => {
+    let createCalls = 0
+    const attached = []
+    const session = makeWorkspaceSession({
+      registry: {
+        resolveByPath: async () => ({
+          attachSession: async (id) => attached.push(id),
+        }),
+        create: async () => {
+          createCalls += 1
+          return { attachSession: async () => {} }
+        },
+      },
+      getAutoCreateWorkspace: () => true,
+    })
+
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 0)
+    assert.deepEqual(attached, ['sess-ws-1'])
+    assert.equal(session.workspaceAttached, true)
+  })
+
+  it('fails soft and clears in-flight state when registry.create rejects', async () => {
+    const session = makeWorkspaceSession({
+      registry: {
+        resolveByPath: async () => undefined,
+        create: async () => {
+          throw new Error('ENOENT')
+        },
+      },
+      getAutoCreateWorkspace: () => true,
+    })
+
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(session.workspaceAttached, false)
+    assert.equal(session.workspaceAttachInFlight, false)
+  })
+})
