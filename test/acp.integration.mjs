@@ -704,7 +704,37 @@ try {
       { id: 'fields', selected: [] },
     ],
   })
-  console.log('ok 5b - ACP elicitation/create form batch (other override, multi-select, decline skip) verified')
+
+  // Abort settles immediately even when the client leaves elicitation/create open (e.g. IDEA 2026.3.2 without $/cancel_request)
+  let abortError
+  nextElicitationResponse = new Promise(() => {})
+  elicitationRequests.length = 0
+  const abortStart = Date.now()
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        const ac = new AbortController()
+        const timer = setTimeout(() => ac.abort(new Error('question timeout')), 30)
+        try {
+          await ctx.userQuestions.ask({ ...askBatch, signal: ac.signal })
+        } catch (err) {
+          abortError = err
+        } finally {
+          clearTimeout(timer)
+        }
+      },
+      blocks: [{ type: 'text', text: 'Continued after timeout.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'Ask me and time out' }],
+  })
+  const abortElapsed = Date.now() - abortStart
+  assert.ok(abortError, 'aborted elicitation must reject promptly')
+  assert.ok(abortElapsed < 1000, `aborted elicitation took ${abortElapsed}ms (expected < 1000ms)`)
+  console.log('ok 5b - ACP elicitation/create form batch (other override, multi-select, decline skip, abort) verified')
 
   // 5c. `/plan <message>` slash command starts a real turn that IDEA must own and stream completely
   receivedUpdates.length = 0
