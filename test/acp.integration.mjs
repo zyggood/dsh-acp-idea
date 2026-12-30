@@ -316,12 +316,16 @@ try {
       fs: { readTextFile: true, writeTextFile: true },
       terminal: true,
       elicitation: { form: {} },
+      session: { compaction: {} },
     },
     clientInfo: { name: 'IntelliJ IDEA', version: '2026.3' },
   })
   assert.equal(initRes.agentCapabilities.loadSession, true, 'loadSession must be advertised')
   assert.equal(initRes.agentCapabilities.promptCapabilities.embeddedContext, true, 'embeddedContext must be advertised')
   assert.equal(initRes.agentCapabilities.mcpCapabilities.http, true, 'HTTP MCP must be advertised')
+  if (typeof ctx.agents?.createFromData === 'function' && typeof ctx.get?.('sessionData')?.open === 'function') {
+    assert.deepEqual(initRes.agentCapabilities.sessionCapabilities.fork, {}, 'session/fork must be advertised')
+  }
   console.log('ok 1 - initialize capabilities verified')
 
   // 2. session/new
@@ -1085,9 +1089,79 @@ try {
     .map((u) => u.update.content?.text ?? '')
     .join('')
   assert.match(legacyHintText, /DSH\) Desktop/, 'legacy IDEA receives a hint directing the user to DSH Desktop')
+
+  // Verify legacy client without `clientCapabilities.session.compaction` does NOT receive `compaction_update`
+  legacyUpdates.length = 0
+  legacyAgent.session.append('compaction/start', { compactionId: 'cmp-legacy-1', turn: null })
+  legacyAgent.session.append('compaction/summary', {
+    compactionId: 'cmp-legacy-1',
+    summary: [{ type: 'text', text: 'Should be gated out.' }],
+  })
+  legacyAgent.session.append('compaction/end', { compactionId: 'cmp-legacy-1', turn: null })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(
+    legacyUpdates.some((u) => u.update.sessionUpdate === 'compaction_update'),
+    false,
+    'compaction_update must NOT be sent when client omitted session.compaction capability',
+  )
+
   await legacyRpc.request(acpSdk.methods.agent.session.close, { sessionId: legacySessionId })
   await legacyDispose?.dispose?.()
   console.log('ok 11 - legacy client without elicitation.form hints IDEA and falls through to DSH Desktop verified')
+
+  // 12. Live compaction_update forwarding (capability-gated) + session/fork
+  const modernSessionRes = await rpc.request(acpSdk.methods.agent.session.new, {
+    cwd: workspaceDir,
+    mcpServers: [],
+  })
+  const modernSessionId = modernSessionRes.sessionId
+  adapter.responses = [{ blocks: [{ type: 'text', text: 'Parent turn before fork.' }], finish: { kind: 'stop' } }]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId: modernSessionId,
+    prompt: [{ type: 'text', text: 'Remember marker: FORK_SOURCE_42' }],
+  })
+
+  receivedUpdates.length = 0
+  const modernAgent = ctx.agents.get(modernSessionId)
+  modernAgent.session.append('compaction/start', { compactionId: 'cmp-modern-1', turn: null })
+  modernAgent.session.append('compaction/summary', {
+    compactionId: 'cmp-modern-1',
+    summary: [{ type: 'text', text: 'Condensed prior turns.' }],
+  })
+  modernAgent.session.append('compaction/end', { compactionId: 'cmp-modern-1', turn: null })
+  await new Promise((r) => setTimeout(r, 40))
+  const compactionUpdates = receivedUpdates
+    .filter((u) => u.sessionId === modernSessionId && u.update.sessionUpdate === 'compaction_update')
+    .map((u) => u.update)
+  assert.equal(compactionUpdates.length, 2, 'emits in_progress and completed compaction_update')
+  assert.equal(compactionUpdates[0].status, 'in_progress')
+  assert.equal(compactionUpdates[1].status, 'completed')
+  assert.deepEqual(compactionUpdates[1].summary, [{ type: 'text', text: 'Condensed prior turns.' }])
+
+  if (initRes.agentCapabilities.sessionCapabilities.fork) {
+    const forkRes = await rpc.request(acpSdk.methods.agent.session.fork, {
+      sessionId: modernSessionId,
+      cwd: workspaceDir,
+      mcpServers: [],
+    })
+    assert.ok(forkRes.sessionId && forkRes.sessionId !== modernSessionId, 'session/fork returned a new sessionId')
+    assert.ok(Array.isArray(forkRes.configOptions) && forkRes.configOptions.length >= 1)
+
+    adapter.requests.length = 0
+    adapter.responses = [{ blocks: [{ type: 'text', text: 'Fork reply!' }], finish: { kind: 'stop' } }]
+    const forkPromptRes = await rpc.request(acpSdk.methods.agent.session.prompt, {
+      sessionId: forkRes.sessionId,
+      prompt: [{ type: 'text', text: 'Follow up in fork' }],
+    })
+    assert.equal(forkPromptRes.stopReason, 'end_turn')
+    const sawParentContext = adapter.requests[0].messages.some(
+      (m) => m.role === 'user' && (m.content ?? []).some((b) => b.text?.includes('FORK_SOURCE_42')),
+    )
+    assert.ok(sawParentContext, 'forked session inherits parent conversation context')
+    await rpc.request(acpSdk.methods.agent.session.close, { sessionId: forkRes.sessionId })
+  }
+  await rpc.request(acpSdk.methods.agent.session.close, { sessionId: modernSessionId })
+  console.log('ok 12 - compaction_update capability gating and session/fork verified')
 
   console.log('\nALL LIVE DSH-ACP-IDEA INTEGRATION CHECKS PASSED!')
   process.exit(0)

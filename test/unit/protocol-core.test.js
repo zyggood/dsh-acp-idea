@@ -12,6 +12,10 @@ import {
   turnEndToStopReason,
 } from '../../lib/codec.js'
 import {
+  createCompactionTracker,
+  extractCompactionSummaryBlocks,
+} from '../../lib/compaction.js'
+import {
   AcpContentError,
   admitAcpPrompt,
   extractPlainSlashCommandLine,
@@ -387,6 +391,68 @@ describe('ACP SDK compatibility (AgentSideConnection fallback)', () => {
           },
         }),
       /incompatible @agentclientprotocol\/sdk/,
+    )
+  })
+})
+
+describe('compaction (compaction/* -> ACP compaction_update)', () => {
+  it('extracts only non-empty text summary blocks', () => {
+    assert.deepEqual(
+      extractCompactionSummaryBlocks([
+        { type: 'text', text: 'Summary line 1' },
+        { type: 'text', text: '' },
+        { type: 'image', data: 'abc' },
+        { type: 'text', text: 'Summary line 2' },
+      ]),
+      [
+        { type: 'text', text: 'Summary line 1' },
+        { type: 'text', text: 'Summary line 2' },
+      ],
+    )
+    assert.deepEqual(extractCompactionSummaryBlocks(undefined), [])
+  })
+
+  it('tracks compaction/start -> compaction/summary -> compaction/end and errors', () => {
+    const tracker = createCompactionTracker()
+    assert.deepEqual(
+      tracker.handleEvent({ type: 'compaction/start', seq: 10, data: { compactionId: 'cmp-1', turn: 1 } }),
+      { sessionUpdate: 'compaction_update', compactionId: 'cmp-1', status: 'in_progress' },
+    )
+    assert.equal(
+      tracker.handleEvent({
+        type: 'compaction/summary',
+        seq: 11,
+        data: { compactionId: 'cmp-1', summary: [{ type: 'text', text: 'Kept key decisions.' }] },
+      }),
+      undefined,
+    )
+    assert.deepEqual(
+      tracker.handleEvent({ type: 'compaction/end', seq: 12, data: { compactionId: 'cmp-1', turn: 1 } }),
+      {
+        sessionUpdate: 'compaction_update',
+        compactionId: 'cmp-1',
+        status: 'completed',
+        summary: [{ type: 'text', text: 'Kept key decisions.' }],
+      },
+    )
+
+    // Failed compaction
+    assert.deepEqual(
+      tracker.handleEvent({ type: 'compaction/start', seq: 20, data: { compactionId: 'cmp-2', turn: null } }),
+      { sessionUpdate: 'compaction_update', compactionId: 'cmp-2', status: 'in_progress' },
+    )
+    assert.deepEqual(
+      tracker.handleEvent({
+        type: 'compaction/end',
+        seq: 21,
+        data: { compactionId: 'cmp-2', turn: null, error: new Error('context unchanged') },
+      }),
+      {
+        sessionUpdate: 'compaction_update',
+        compactionId: 'cmp-2',
+        status: 'failed',
+        error: 'context unchanged',
+      },
     )
   })
 })
