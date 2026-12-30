@@ -285,6 +285,8 @@ try {
   // Connect a real ACP Client acting as IntelliJ IDEA
   const receivedUpdates = []
   const permissionRequests = []
+  const elicitationRequests = []
+  let nextElicitationResponse = { action: 'decline' }
 
   const clientConn = acpSdk
     .client({ name: 'intellij-idea-test-client' })
@@ -299,6 +301,10 @@ try {
       const pick = allowAlways ?? allowOnce ?? params.options[0]
       return { outcome: { outcome: 'selected', optionId: pick.optionId } }
     })
+    .onRequest(acpSdk.methods.client.elicitation.create, async ({ params }) => {
+      elicitationRequests.push(params)
+      return nextElicitationResponse
+    })
     .connect(clientStream)
 
   const rpc = clientConn.agent
@@ -306,7 +312,11 @@ try {
   // 1. initialize
   const initRes = await rpc.request(acpSdk.methods.agent.initialize, {
     protocolVersion: acpSdk.PROTOCOL_VERSION,
-    clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+    clientCapabilities: {
+      fs: { readTextFile: true, writeTextFile: true },
+      terminal: true,
+      elicitation: { form: {} },
+    },
     clientInfo: { name: 'IntelliJ IDEA', version: '2026.3' },
   })
   assert.equal(initRes.agentCapabilities.loadSession, true, 'loadSession must be advertised')
@@ -590,6 +600,97 @@ try {
     'exiting plan mode also refreshes config_option_update so the IDEA mode selector follows',
   )
   console.log('ok 5 - Plan mode + exit_plan_mode review bridge verified')
+
+  // 5b. Normal user questions use ACP elicitation/create (form mode) in a single batch
+  permissionRequests.length = 0
+  elicitationRequests.length = 0
+  desktopQuestions.length = 0
+  const askAgent = ctx.agents.get(sessionId)
+  const askBatch = {
+    agent: askAgent,
+    wait: { callId: 'call_ask_batch_1' },
+    questions: [
+      {
+        id: 'poster',
+        header: '第3点「海报」',
+        question: '导出PDF最上面的「海报」指哪个？',
+        options: [
+          { label: '标题区', description: '顶部标题和统计区间' },
+          { label: '水印' },
+        ],
+      },
+      {
+        id: 'fields',
+        header: '统计列',
+        question: '需要显示哪些列？',
+        multiSelect: true,
+        options: [
+          { label: '里程' },
+          { label: '工时' },
+        ],
+      },
+    ],
+  }
+
+  let acceptAnswer
+  nextElicitationResponse = {
+    action: 'accept',
+    content: {
+      poster: '标题区',
+      poster__other: '写错了，是海拔',
+      fields: ['里程', '工时'],
+      fields__other: '海拔时长',
+    },
+  }
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        acceptAnswer = await ctx.userQuestions.ask(askBatch)
+      },
+      blocks: [{ type: 'text', text: 'Got your elicitation answers.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'Ask me with elicitation' }],
+  })
+  assert.equal(elicitationRequests.length, 1, 'entire batch sent in one elicitation/create request')
+  assert.equal(elicitationRequests[0].mode, 'form')
+  assert.equal(permissionRequests.length, 0, 'normal questions must NOT use session/request_permission')
+  assert.equal(desktopQuestions.length, 0, 'elicitation-capable IDEA must handle question without Desktop fallback')
+  assert.deepEqual(acceptAnswer, {
+    answers: [
+      { id: 'poster', selected: [], custom: '写错了，是海拔' },
+      { id: 'fields', selected: ['里程', '工时'], custom: '海拔时长' },
+    ],
+  })
+
+  // Decline skips the whole batch
+  let declineAnswer
+  nextElicitationResponse = { action: 'decline' }
+  elicitationRequests.length = 0
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        declineAnswer = await ctx.userQuestions.ask(askBatch)
+      },
+      blocks: [{ type: 'text', text: 'Skipped.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: 'Ask me and decline' }],
+  })
+  assert.equal(elicitationRequests.length, 1)
+  assert.deepEqual(declineAnswer, {
+    answers: [
+      { id: 'poster', selected: [] },
+      { id: 'fields', selected: [] },
+    ],
+  })
+  console.log('ok 5b - ACP elicitation/create form batch (other override, multi-select, decline skip) verified')
 
   // 6. Test active session/load (IDEA re-opens an active tab without calling session/close)
   receivedUpdates.length = 0
@@ -912,6 +1013,81 @@ try {
     'Desktop turn completed cleanly after IDEA detached',
   )
   console.log('ok 10 - cross-end live Desktop attach, non-destructive detach, and mid-turn close protection verified')
+
+  // 11. Legacy ACP client WITHOUT `elicitation.form` -> hint in IDEA + fall through to DSH Desktop UI
+  const legacyC2s = new TransformStream()
+  const legacyS2c = new TransformStream()
+  const legacyAgentStream = acpSdk.ndJsonStream(legacyS2c.writable, legacyC2s.readable)
+  const legacyClientStream = acpSdk.ndJsonStream(legacyC2s.writable, legacyS2c.readable)
+
+  const legacyDispose = ctx.plugin(
+    { name: `${acpIdeaPlugin.name}-legacy`, inject: acpIdeaPlugin.inject, apply: acpIdeaPlugin.apply },
+    { provider: 'scripted', model: 'model-fast', stream: legacyAgentStream },
+  )
+  await new Promise((r) => setTimeout(r, 100))
+
+  const legacyUpdates = []
+  const legacyPermissions = []
+  const legacyClient = acpSdk
+    .client({ name: 'legacy-idea-test-client' })
+    .onNotification(acpSdk.methods.client.session.update, ({ params }) => {
+      legacyUpdates.push(params)
+    })
+    .onRequest(acpSdk.methods.client.session.requestPermission, async ({ params }) => {
+      legacyPermissions.push(params)
+      return { outcome: { outcome: 'cancelled' } }
+    })
+    .connect(legacyClientStream)
+  const legacyRpc = legacyClient.agent
+
+  await legacyRpc.request(acpSdk.methods.agent.initialize, {
+    protocolVersion: acpSdk.PROTOCOL_VERSION,
+    clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+    clientInfo: { name: 'Legacy IDEA', version: '2025.2' },
+  })
+  const legacyNew = await legacyRpc.request(acpSdk.methods.agent.session.new, {
+    cwd: workspaceDir,
+    mcpServers: [],
+  })
+  const legacySessionId = legacyNew.sessionId
+  const legacyAgent = ctx.agents.get(legacySessionId)
+
+  desktopQuestions.length = 0
+  let legacyFallbackAnswer
+  adapter.responses = [
+    {
+      onEnter: async () => {
+        legacyFallbackAnswer = await ctx.userQuestions.ask({
+          agent: legacyAgent,
+          questions: [
+            {
+              id: 'layout',
+              header: 'Layout',
+              question: 'Which layout?',
+              options: [{ label: 'Compact' }, { label: 'Spacious' }],
+            },
+          ],
+        })
+      },
+      blocks: [{ type: 'text', text: 'Answered on Desktop.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  await legacyRpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId: legacySessionId,
+    prompt: [{ type: 'text', text: 'Ask via legacy client' }],
+  })
+  assert.equal(legacyPermissions.length, 0, 'legacy client must NOT hijack normal question into request_permission')
+  assert.equal(desktopQuestions.length, 1, 'legacy client must fall through to DSH Desktop user-questions handler')
+  assert.deepEqual(legacyFallbackAnswer, { answers: [{ id: 'layout', selected: ['Compact'] }] })
+  const legacyHintText = legacyUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content?.text ?? '')
+    .join('')
+  assert.match(legacyHintText, /DSH\) Desktop/, 'legacy IDEA receives a hint directing the user to DSH Desktop')
+  await legacyRpc.request(acpSdk.methods.agent.session.close, { sessionId: legacySessionId })
+  await legacyDispose?.dispose?.()
+  console.log('ok 11 - legacy client without elicitation.form hints IDEA and falls through to DSH Desktop verified')
 
   console.log('\nALL LIVE DSH-ACP-IDEA INTEGRATION CHECKS PASSED!')
   process.exit(0)

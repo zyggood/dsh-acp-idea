@@ -23,8 +23,13 @@ import {
 import {
   SessionPermissionMemory,
   buildApprovalPermissionRequest,
+  buildQuestionElicitationRequest,
   buildQuestionPermissionRequest,
   canBridgeUserQuestion,
+  canElicitUserQuestion,
+  formatDesktopQuestionFallbackNotice,
+  isPermissionIntentQuestion,
+  parseQuestionElicitationResponse,
 } from '../../lib/permissions.js'
 import { AcpPresetControl, AcpPresetError, PRESET_CONFIG_ID } from '../../lib/presets.js'
 import { AcpTeamControl, AcpTeamError, TEAM_CONFIG_ID } from '../../lib/team.js'
@@ -340,11 +345,164 @@ describe('permissions & plan-review question bridge', () => {
       ],
     }
     assert.equal(canBridgeUserQuestion(planQ), true)
+    assert.equal(isPermissionIntentQuestion(planQ), true)
     const bridged = buildQuestionPermissionRequest('sess-1', planQ)
     assert.equal(bridged.params.toolCall.title, 'Review implementation plan')
     assert.equal(bridged.params.options[0].kind, 'allow_once')
     assert.equal(bridged.params.options[1].kind, 'reject_once')
     assert.equal(bridged.labelByOptionId.get('opt-0'), 'Approve')
+
+    // Fixed approval intent also uses permission dialog
+    assert.equal(
+      isPermissionIntentQuestion({
+        questions: [
+          {
+            id: 'perm',
+            question: 'Allow access?',
+            options: [{ label: 'Allow' }, { label: 'Deny' }],
+            intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+          },
+        ],
+      }),
+      true,
+    )
+
+    // Plain user question without intent must NOT be routed to permission dialog
+    assert.equal(
+      isPermissionIntentQuestion({
+        questions: [
+          {
+            id: 'poster',
+            question: 'What does poster mean?',
+            options: [{ label: 'A' }, { label: 'B' }],
+          },
+        ],
+      }),
+      false,
+    )
+  })
+
+  it('builds and parses ACP form elicitation for single-select, multi-select, text, other, and skip', () => {
+    const batch = {
+      wait: { callId: 'call_ask_1' },
+      questions: [
+        {
+          id: 'poster',
+          header: '第3点「海报」',
+          question: '这里的海报指哪个？',
+          options: [
+            { label: '标题区', description: '顶部的标题块' },
+            { label: '水印' },
+          ],
+        },
+        {
+          id: 'fields',
+          header: '展示字段',
+          question: '还要显示哪些列？',
+          multiSelect: true,
+          options: [
+            { label: '里程' },
+            { label: '工时' },
+          ],
+        },
+        {
+          id: 'note',
+          question: '有没有其他补充要求？',
+        },
+      ],
+    }
+
+    assert.equal(canElicitUserQuestion(batch), true)
+    assert.equal(isPermissionIntentQuestion(batch), false)
+
+    const { params, fields } = buildQuestionElicitationRequest('sess-e1', batch, {
+      toolCallId: 'call_ask_1',
+    })
+    assert.equal(params.mode, 'form')
+    assert.equal(params.sessionId, 'sess-e1')
+    assert.equal(params.toolCallId, 'call_ask_1')
+    assert.equal(params.requestedSchema.type, 'object')
+    assert.equal(params.requestedSchema.required, undefined)
+
+    const props = params.requestedSchema.properties
+    assert.equal(props.poster.type, 'string')
+    assert.equal(props.poster.oneOf.length, 2)
+    assert.equal(props.poster.oneOf[0].const, '标题区')
+    assert.equal(props.poster.oneOf[0].description, '顶部的标题块')
+    assert.equal(props.poster__other.type, 'string')
+    assert.equal(props.fields.type, 'array')
+    assert.equal(props.fields.items.anyOf.length, 2)
+    assert.equal(props.fields__other.type, 'string')
+    assert.equal(props.note.type, 'string')
+
+    // Single-select custom text overrides selected; multi-select preserves both; text maps to custom
+    const parsedOverride = parseQuestionElicitationResponse(batch, fields, {
+      action: 'accept',
+      content: {
+        poster: '标题区',
+        poster__other: '写错了，是海拔',
+        fields: ['里程', '工时'],
+        fields__other: '海拔时长',
+        note: '字体放大',
+      },
+    })
+    assert.deepEqual(parsedOverride, {
+      answers: [
+        { id: 'poster', selected: [], custom: '写错了，是海拔' },
+        { id: 'fields', selected: ['里程', '工时'], custom: '海拔时长' },
+        { id: 'note', selected: [], custom: '字体放大' },
+      ],
+    })
+
+    // Single-select option without custom; blank fields become skipped ({ selected: [] })
+    const parsedSelectedAndSkip = parseQuestionElicitationResponse(batch, fields, {
+      action: 'accept',
+      content: {
+        poster: '水印',
+        poster__other: '   ',
+        fields: [],
+        note: '',
+      },
+    })
+    assert.deepEqual(parsedSelectedAndSkip, {
+      answers: [
+        { id: 'poster', selected: ['水印'] },
+        { id: 'fields', selected: [] },
+        { id: 'note', selected: [] },
+      ],
+    })
+
+    // Decline skips the entire batch
+    const parsedDecline = parseQuestionElicitationResponse(batch, fields, { action: 'decline' })
+    assert.deepEqual(parsedDecline, {
+      answers: [
+        { id: 'poster', selected: [] },
+        { id: 'fields', selected: [] },
+        { id: 'note', selected: [] },
+      ],
+    })
+
+    // Cancel throws
+    assert.throws(
+      () => parseQuestionElicitationResponse(batch, fields, { action: 'cancel' }),
+      /user question cancelled/,
+    )
+  })
+
+  it('formats Desktop fallback notices in Chinese and English', () => {
+    const zhNotice = formatDesktopQuestionFallbackNotice({
+      questions: [{ id: 'q1', header: '第3点', question: '这里的海报指哪个？' }],
+    })
+    assert.match(zhNotice, /DSH\) 桌面端/)
+    assert.match(zhNotice, /elicitation/)
+    assert.match(zhNotice, /第3点: 这里的海报指哪个？/)
+
+    const enNotice = formatDesktopQuestionFallbackNotice({
+      questions: [{ id: 'q1', question: 'Which layout do you prefer?' }],
+    })
+    assert.match(enNotice, /DSH\) Desktop/)
+    assert.match(enNotice, /elicitation/)
+    assert.match(enNotice, /Which layout do you prefer\?/)
   })
 })
 
