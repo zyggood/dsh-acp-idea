@@ -22,7 +22,7 @@ import {
   formatEmbeddedTextResource,
   formatResourceLink,
 } from '../../lib/content.js'
-import { todosToAcpPlan } from '../../lib/plan.js'
+import { buildPlanMarkdownUpdate, todosToAcpPlan } from '../../lib/plan.js'
 import { buildReplayUpdates } from '../../lib/replay.js'
 import {
   buildToolCallUpdate,
@@ -454,5 +454,51 @@ describe('compaction (compaction/* -> ACP compaction_update)', () => {
         error: 'context unchanged',
       },
     )
+  })
+})
+
+describe('plan_update markdown document', () => {
+  it('builds plan_update for non-empty markdown and ignores empty content', () => {
+    assert.deepEqual(buildPlanMarkdownUpdate('call-plan-1', '# Plan\n\n1. Step'), {
+      sessionUpdate: 'plan_update',
+      plan: {
+        type: 'markdown',
+        planId: 'call-plan-1',
+        content: '# Plan\n\n1. Step',
+      },
+    })
+    assert.equal(buildPlanMarkdownUpdate('call-plan-1', '   '), undefined)
+    assert.equal(buildPlanMarkdownUpdate('call-plan-1', undefined), undefined)
+  })
+
+  it('replays exit_plan_mode as plan_update only when includePlanUpdate is true', async () => {
+    const events = [
+      {
+        type: 'tool/call',
+        seq: 1,
+        time: 1000,
+        data: {
+          callId: 'tc-plan-1',
+          name: 'exit_plan_mode',
+          arguments: JSON.stringify({ plan: '# Replay Plan\n\n- Item A' }),
+        },
+      },
+    ]
+    const fakeCtx = { get: () => undefined }
+    const fakeAgent = { session: { seq: 1, snapshotEvents: () => events } }
+
+    const withoutPlan = await buildReplayUpdates(fakeCtx, fakeAgent, '/ws')
+    assert.equal(withoutPlan.some((u) => u.sessionUpdate === 'plan_update'), false)
+
+    const withPlan = await buildReplayUpdates(fakeCtx, fakeAgent, '/ws', { includePlanUpdate: true })
+    const planUpdate = withPlan.find((u) => u.sessionUpdate === 'plan_update')
+    assert.deepEqual(planUpdate, {
+      sessionUpdate: 'plan_update',
+      plan: {
+        type: 'markdown',
+        planId: 'tc-plan-1',
+        content: '# Replay Plan\n\n- Item A',
+      },
+    })
   })
 })

@@ -317,6 +317,7 @@ try {
       terminal: true,
       elicitation: { form: {} },
       session: { compaction: {} },
+      plan: {},
     },
     clientInfo: { name: 'IntelliJ IDEA', version: '2026.3' },
   })
@@ -592,6 +593,15 @@ try {
   assert.equal(permissionRequests[0].toolCall.title, 'Review implementation plan')
   assert.equal(desktopQuestions.length, 0, 'IDEA-owned user-question must prepend before Desktop UI handler')
   assert.ok(
+    receivedUpdates.some(
+      (u) =>
+        u.update.sessionUpdate === 'plan_update' &&
+        u.update.plan?.type === 'markdown' &&
+        u.update.plan?.content?.includes('# Implementation Plan'),
+    ),
+    'exit_plan_mode emits native ACP plan_update markdown document when client advertises plan capability',
+  )
+  assert.ok(
     receivedUpdates.some((u) => u.update.sessionUpdate === 'current_mode_update' && u.update.currentModeId !== 'plan'),
     'exiting plan mode automatically synced current_mode_update back out of plan',
   )
@@ -695,6 +705,52 @@ try {
     ],
   })
   console.log('ok 5b - ACP elicitation/create form batch (other override, multi-select, decline skip) verified')
+
+  // 5c. `/plan <message>` slash command starts a real turn that IDEA must own and stream completely
+  receivedUpdates.length = 0
+  permissionRequests.length = 0
+  adapter.responses = [
+    {
+      blocks: [
+        { type: 'reasoning', text: 'Planning via /plan command.', chunks: ['Planning via ', '/plan command.'] },
+        { type: 'text', text: 'Drafting slash plan.', chunks: ['Drafting ', 'slash plan.'] },
+        {
+          type: 'tool-call',
+          id: 'tc-slash-exit-plan',
+          name: 'exit_plan_mode',
+          arguments: JSON.stringify({ plan: '# Slash Plan\n\n1. Verify streaming' }),
+        },
+      ],
+      finish: { kind: 'tool-calls' },
+    },
+    {
+      blocks: [{ type: 'text', text: 'Slash plan approved.' }],
+      finish: { kind: 'stop' },
+    },
+  ]
+  const slashPlanRes = await rpc.request(acpSdk.methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: 'text', text: '/plan Draft a refactor plan via slash command' }],
+  })
+  assert.equal(slashPlanRes.stopReason, 'end_turn')
+  const slashPlanText = receivedUpdates
+    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.update.content?.text ?? '')
+    .join('')
+  assert.ok(slashPlanText.includes('Plan mode on.'), 'IDEA receives /plan command acknowledgement')
+  assert.ok(slashPlanText.includes('Drafting slash plan.'), 'IDEA streams model output from turn started by /plan')
+  assert.ok(slashPlanText.includes('Slash plan approved.'), 'IDEA streams final output after exit_plan_mode approval')
+  assert.ok(
+    receivedUpdates.some(
+      (u) =>
+        u.update.sessionUpdate === 'plan_update' &&
+        u.update.plan?.type === 'markdown' &&
+        u.update.plan?.content?.includes('# Slash Plan'),
+    ),
+    'IDEA receives plan_update markdown document from /plan <message> turn',
+  )
+  assert.equal(permissionRequests.length, 1, 'exit_plan_mode approval routed to IDEA for /plan <message> turn')
+  console.log('ok 5c - /plan <message> slash-command turn ownership & streaming verified')
 
   // 6. Test active session/load (IDEA re-opens an active tab without calling session/close)
   receivedUpdates.length = 0
