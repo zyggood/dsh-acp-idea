@@ -912,7 +912,7 @@ try {
   assert.equal(desktopApprovals.length, 1, 'DSH Desktop fallback approval handler received its own approval')
   console.log('ok 7 - turn isolation, Desktop approval routing, Strategy A busy fail-fast, and cancel isolation verified')
 
-  // 10. Continuing in IDEA after DSH Desktop finished (without reloading) emits synced-context notice once
+  // 10. Continuing in IDEA after DSH Desktop finished keeps context without misleading synced-context notice
   receivedUpdates.length = 0
   adapter.requests.length = 0
   adapter.responses = [
@@ -934,25 +934,12 @@ try {
     .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
     .map((u) => u.update.content.text)
     .join('')
-  assert.ok(
-    afterDesktopText.includes('Synced context: 1 turn completed in DSH Desktop'),
-    'IDEA receives concise synced-context notice before reply',
+  assert.equal(
+    afterDesktopText,
+    'Continuing smoothly in IDEA.',
+    'IDEA receives clean reply without misleading synced-context notice',
   )
-  assert.ok(afterDesktopText.includes('Continuing smoothly in IDEA.'))
-
-  // Next consecutive IDEA turn must NOT repeat the synced-context notice
-  receivedUpdates.length = 0
-  adapter.responses = [{ blocks: [{ type: 'text', text: 'Steady IDEA turn.' }], finish: { kind: 'stop' } }]
-  await rpc.request(acpSdk.methods.agent.session.prompt, {
-    sessionId,
-    prompt: [{ type: 'text', text: 'IDEA turn 4' }],
-  })
-  const steadyText = receivedUpdates
-    .filter((u) => u.update.sessionUpdate === 'agent_message_chunk')
-    .map((u) => u.update.content.text)
-    .join('')
-  assert.ok(!steadyText.includes('Synced context:'), 'synced-context notice must not repeat without new external turns')
-  console.log('ok 8 - cross-end context continuity and one-shot synced-context notice verified')
+  console.log('ok 8 - cross-end context continuity verified without synced-context notice')
 
   // 11. IDEA turn running while DSH Desktop queues next turn: IDEA settles without hanging on Desktop's turn
   receivedUpdates.length = 0
