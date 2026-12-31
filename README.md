@@ -132,3 +132,7 @@ npm run test:all
 ```
 
 See [README.zh-CN.md](README.zh-CN.md) for detailed Chinese documentation.
+
+## DSH Plugin Listing Authorization
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。

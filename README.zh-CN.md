@@ -177,3 +177,7 @@ npm run test:all
 
 - 基于 IDEA `clientCapabilities.fs` 的 `fs/read_text_file`（读取未保存编辑器缓冲）与 `fs/write_text_file`（走 IDEA VFS / Undo / Local History）代理层。
 - 基于 IDEA `clientCapabilities.terminal` 的内嵌终端执行与实时流输出。
+
+## DSH Plugin 收录声明
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
