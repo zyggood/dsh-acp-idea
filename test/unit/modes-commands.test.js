@@ -25,7 +25,6 @@ import {
   buildApprovalPermissionRequest,
   buildQuestionElicitationRequest,
   buildQuestionPermissionRequest,
-  canBridgeUserQuestion,
   canElicitUserQuestion,
   formatDesktopQuestionFallbackNotice,
   isPermissionIntentQuestion,
@@ -344,7 +343,6 @@ describe('permissions & plan-review question bridge', () => {
         },
       ],
     }
-    assert.equal(canBridgeUserQuestion(planQ), true)
     assert.equal(isPermissionIntentQuestion(planQ), true)
     const bridged = buildQuestionPermissionRequest('sess-1', planQ)
     assert.equal(bridged.params.toolCall.title, 'Review implementation plan')

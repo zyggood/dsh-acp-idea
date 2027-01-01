@@ -145,6 +145,8 @@ describe('desktop loopback ACP bridge', () => {
           ...process.env,
           DSH_HOME: dir,
           DSH_BIN: fakeDshBin,
+          DSH_ACP_IDEA_PREFER_CLI: '1',
+          DSH_DESKTOP_DIR: join(dir, 'nonexistent-desktop'),
           DSH_ACP_IDEA_BRIDGE_WATCH_MS: '100',
         },
       },

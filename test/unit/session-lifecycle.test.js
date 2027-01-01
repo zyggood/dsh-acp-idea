@@ -7,7 +7,16 @@ import { resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { requireDshModuleSync } from '../../lib/dsh-runtime.js'
 import { IdeaAcpSession } from '../../lib/session.js'
-import { buildQuestionPermissionRequest, canBridgeUserQuestion } from '../../lib/permissions.js'
+import { buildQuestionPermissionRequest } from '../../lib/permissions.js'
+
+const makeTestDeps = (acpSdk) => ({
+  acp: acpSdk,
+  brand: { brandString: (v) => v },
+  llm: { errorChain: (e) => (e instanceof Error ? e.message : String(e)) },
+  agent: { installModelSelection: () => {} },
+  attachment: { isImageAdmissionError: () => false },
+  mcpClient: { Config: (c) => c },
+})
 
 describe('turn isolation & cross-end handoff (unit)', () => {
   it('isExternallyBusy flags running/user-queued work but ignores passive inject() notices', () => {
@@ -143,15 +152,6 @@ describe('turn isolation & cross-end handoff (unit)', () => {
 })
 
 describe('session/load concurrency & transient Desktop handoff (no false session is already active)', () => {
-  const makeTestDeps = (acpSdk) => ({
-    acp: acpSdk,
-    brand: { brandString: (v) => v },
-    llm: { errorChain: (e) => (e instanceof Error ? e.message : String(e)) },
-    agent: { installModelSelection: () => {} },
-    attachment: { isImageAdmissionError: () => false },
-    mcpClient: { Config: (c) => c },
-  })
-
   it('waits for transient ctx.sessions -> ctx.agents transition and serializes concurrent session/load calls', async () => {
     const { apply } = await import('../../index.js')
     const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
@@ -330,7 +330,7 @@ describe('session/load concurrency & transient Desktop handoff (no false session
 })
 
 describe('approval & user-questions waterfall priority (IDEA before Desktop UI)', () => {
-  it('supports multiple sequential single-select questions in canBridgeUserQuestion/buildQuestionPermissionRequest', () => {
+  it('supports multiple sequential single-select questions in buildQuestionPermissionRequest', () => {
     const req = {
       wait: { callId: 'call_multi_1' },
       questions: [
@@ -354,7 +354,6 @@ describe('approval & user-questions waterfall priority (IDEA before Desktop UI)'
         },
       ],
     }
-    assert.equal(canBridgeUserQuestion(req), true)
     const first = buildQuestionPermissionRequest('s1', req, 0)
     const second = buildQuestionPermissionRequest('s1', req, 1)
     assert.equal(first.params.toolCall.title, '[1/2] Scope')
@@ -362,14 +361,6 @@ describe('approval & user-questions waterfall priority (IDEA before Desktop UI)'
     assert.notEqual(first.params.toolCall.toolCallId, second.params.toolCall.toolCallId)
     assert.equal(first.labelByOptionId.get('opt-0'), 'Current org')
     assert.equal(second.labelByOptionId.get('opt-1'), 'No')
-
-    // Multi-select still returns false (not representable in single-pick ACP permission dialog)
-    assert.equal(
-      canBridgeUserQuestion({
-        questions: [{ id: 'm', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }],
-      }),
-      false,
-    )
   })
 
   it('registers approval/request and user-questions/request with { prepend: true }', async () => {
@@ -531,20 +522,412 @@ describe('Desktop workspace auto-attach & autoCreateWorkspace', () => {
     assert.equal(session.workspaceAttached, true)
   })
 
-  it('fails soft and clears in-flight state when registry.create rejects', async () => {
+  it('fails soft, clears in-flight state, and stops retrying after registry.create rejects', async () => {
+    let createCalls = 0
+    let flushCalls = 0
     const session = makeWorkspaceSession({
       registry: {
         resolveByPath: async () => undefined,
         create: async () => {
+          createCalls += 1
           throw new Error('ENOENT')
         },
       },
       getAutoCreateWorkspace: () => true,
+      flush: async () => {
+        flushCalls += 1
+      },
     })
 
     session.attachToMatchingDesktopWorkspace()
     await flushMicrotasks()
     assert.equal(session.workspaceAttached, false)
+    assert.equal(session.workspaceAttachFailed, true)
     assert.equal(session.workspaceAttachInFlight, false)
+    assert.equal(createCalls, 1)
+    assert.equal(flushCalls, 0)
+
+    // Subsequent turn should NOT retry after an actual failure
+    session.attachToMatchingDesktopWorkspace()
+    await flushMicrotasks()
+    assert.equal(createCalls, 1)
+    assert.equal(flushCalls, 0)
+  })
+})
+
+describe('session/fork lifecycle & failure cleanup', () => {
+  const setupForkHarness = async ({
+    liveSession,
+    sessionDataOpen,
+    createFromData,
+    listProviders,
+    listModels,
+    persistenceDelete,
+    persistenceStat,
+  }) => {
+    const { apply } = await import('../../index.js')
+    const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
+    const { TransformStream } = await import('node:stream/web')
+
+    const c2s = new TransformStream()
+    const s2c = new TransformStream()
+    const serverStream = acpSdk.ndJsonStream(s2c.writable, c2s.readable)
+    const clientStream = acpSdk.ndJsonStream(c2s.writable, s2c.readable)
+
+    const fakeCtx = {
+      agents: {
+        get: (id) => (liveSession && id === liveSession.id ? { id, session: liveSession } : undefined),
+        createFromData,
+      },
+      sessions: {
+        get: (id) => (liveSession && id === liveSession.id ? liveSession : undefined),
+        flush: async () => {},
+      },
+      sessionPersistence: {
+        stat: persistenceStat ?? (async () => ({ header: { id: 'src-1', cwd: resolve('/workspace/project') } })),
+        list: async () => [],
+        delete: persistenceDelete ?? (async () => {}),
+      },
+      llm: {
+        listProviders: listProviders ?? (() => [{ id: 'deepseek-official', name: 'DeepSeek' }]),
+        listModels: listModels ?? (async () => [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }]),
+        resolveCallConfig: async () => ({
+          config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+          adapterDefaults: {},
+        }),
+        resolveModel: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+        resolveModelInfo: async () => ({ provider: 'deepseek-official', id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }),
+      },
+      logger: { warn() {}, info() {} },
+      get: (name) => (name === 'sessionData' && sessionDataOpen ? { open: sessionDataOpen } : undefined),
+      on: () => () => {},
+      effect: () => {},
+    }
+
+    apply(fakeCtx, { stream: serverStream, deps: makeTestDeps(acpSdk) })
+    const clientConn = acpSdk
+      .client({ name: 'idea-fork-test' })
+      .onNotification(acpSdk.methods.client.session.update, () => {})
+      .connect(clientStream)
+
+    return { acpSdk, clientConn, close: () => c2s.writable.close() }
+  }
+
+  it('prefers liveSession.readonlyView().fork() without calling sessionData.open()', async () => {
+    const cwd = resolve('/workspace/project')
+    let openCalls = 0
+    let forkOpts
+    const childData = {
+      header: { id: 'child-1', cwd },
+      close: async () => {},
+    }
+    const liveSession = {
+      id: 'src-live',
+      seq: 3,
+      header: { id: 'src-live', cwd },
+      readonlyView: () => ({
+        header: { id: 'src-live', cwd },
+        snapshotEvents: () => [
+          { type: 'user/message', seq: 0 },
+          { type: 'turn/end', seq: 1 },
+        ],
+        fork: async (childId, opts) => {
+          forkOpts = { childId, opts }
+          return { ...childData, header: { id: childId, cwd } }
+        },
+      }),
+    }
+
+    const harness = await setupForkHarness({
+      liveSession,
+      sessionDataOpen: async () => {
+        openCalls += 1
+        throw new Error('sessionData.open should not be called for live readonlyView')
+      },
+      createFromData: async (data, options) => {
+        const agent = {
+          id: data.header.id,
+          status: 'idle',
+          session: {
+            id: data.header.id,
+            seq: 2,
+            header: data.header,
+            snapshotEvents: () => [{ type: 'user/message', seq: 0, data: { source: { kind: 'user' } } }],
+            requestHeader: () => undefined,
+          },
+          ctx: {},
+          model: {
+            current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+            select: () => {},
+          },
+          whenIdle: async () => {},
+        }
+        await options.setup({}, agent)
+        return { agent, dispose: async () => {} }
+      },
+    })
+
+    const res = await harness.clientConn.agent.request(harness.acpSdk.methods.agent.session.fork, {
+      sessionId: 'src-live',
+      cwd,
+      mcpServers: [],
+    })
+    assert.equal(openCalls, 0)
+    assert.equal(forkOpts.opts.at, 1)
+    assert.ok(forkOpts.opts.signal instanceof AbortSignal)
+    assert.equal(res.sessionId, forkOpts.childId)
+    await harness.close()
+  })
+
+  it('clamps fork boundary to persistedEventCount when opening persisted session data', async () => {
+    const cwd = resolve('/workspace/project')
+    let forkAt
+    const allEvents = [
+      { type: 'user/message', seq: 0 },
+      { type: 'turn/end', seq: 1 },
+      { type: 'turn/end', seq: 2 },
+    ]
+    const harness = await setupForkHarness({
+      sessionDataOpen: async () => ({
+        header: { id: 'src-disk', cwd },
+        persistedEventCount: 2,
+        snapshotEvents: (from = 0, to = allEvents.length) => allEvents.slice(from, to),
+        fork: async (childId, opts) => {
+          forkAt = opts.at
+          return { header: { id: childId, cwd }, close: async () => {} }
+        },
+        close: async () => {},
+      }),
+      createFromData: async (data, options) => {
+        const agent = {
+          id: data.header.id,
+          status: 'idle',
+          session: {
+            id: data.header.id,
+            seq: 2,
+            header: data.header,
+            snapshotEvents: () => [{ type: 'user/message', seq: 0, data: { source: { kind: 'user' } } }],
+            requestHeader: () => undefined,
+          },
+          ctx: {},
+          model: {
+            current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+            select: () => {},
+          },
+          whenIdle: async () => {},
+        }
+        await options.setup({}, agent)
+        return { agent, dispose: async () => {} }
+      },
+    })
+
+    await harness.clientConn.agent.request(harness.acpSdk.methods.agent.session.fork, {
+      sessionId: 'src-disk',
+      cwd,
+      mcpServers: [],
+    })
+    assert.equal(forkAt, 1, 'fork boundary must ignore synthetic events at seq >= persistedEventCount')
+    await harness.close()
+  })
+
+  it('closes childData and deletes orphan childId when createFromData throws', async () => {
+    const cwd = resolve('/workspace/project')
+    let childClosed = 0
+    const deletedIds = []
+    let forkedChildId
+    const liveSession = {
+      id: 'src-fail-create',
+      header: { id: 'src-fail-create', cwd },
+      readonlyView: () => ({
+        header: { id: 'src-fail-create', cwd },
+        snapshotEvents: () => [
+          { type: 'user/message', seq: 0 },
+          { type: 'turn/end', seq: 1 },
+        ],
+        fork: async (childId) => {
+          forkedChildId = childId
+          return {
+            header: { id: childId, cwd },
+            close: async () => {
+              childClosed += 1
+            },
+          }
+        },
+      }),
+    }
+
+    const harness = await setupForkHarness({
+      liveSession,
+      createFromData: async () => {
+        throw new Error('boom in createFromData')
+      },
+      persistenceDelete: async (id) => {
+        deletedIds.push(id)
+      },
+    })
+
+    await assert.rejects(
+      () =>
+        harness.clientConn.agent.request(harness.acpSdk.methods.agent.session.fork, {
+          sessionId: 'src-fail-create',
+          cwd,
+          mcpServers: [],
+        }),
+      /boom in createFromData|Internal error/,
+    )
+    assert.equal(childClosed, 1, 'childData.close() must be called when createFromData fails')
+    assert.deepEqual(deletedIds, [forkedChildId], 'orphan childId must be deleted from persistence')
+    await harness.close()
+  })
+
+  it('closes record and deletes orphan childId when activation fails after IdeaAcpSession.fork', async () => {
+    const cwd = resolve('/workspace/project')
+    let disposed = 0
+    const deletedIds = []
+    let forkedChildId
+    let forked = false
+    const liveSession = {
+      id: 'src-fail-activate',
+      header: { id: 'src-fail-activate', cwd },
+      readonlyView: () => ({
+        header: { id: 'src-fail-activate', cwd },
+        snapshotEvents: () => [
+          { type: 'user/message', seq: 0 },
+          { type: 'turn/end', seq: 1 },
+        ],
+        fork: async (childId) => {
+          forkedChildId = childId
+          forked = true
+          return {
+            header: { id: childId, cwd },
+            close: async () => {},
+          }
+        },
+      }),
+    }
+
+    const harness = await setupForkHarness({
+      liveSession,
+      listProviders: () => {
+        // Succeed before fork, fail during post-fork record.configOptions()
+        if (forked) throw new Error('boom in configOptions')
+        return [{ id: 'deepseek-official', name: 'DeepSeek' }]
+      },
+      createFromData: async (data, options) => {
+        const agent = {
+          id: data.header.id,
+          status: 'idle',
+          session: {
+            id: data.header.id,
+            seq: 2,
+            header: data.header,
+            snapshotEvents: () => [{ type: 'user/message', seq: 0, data: { source: { kind: 'user' } } }],
+            requestHeader: () => undefined,
+          },
+          ctx: {},
+          model: {
+            current: () => ({ provider: 'deepseek-official', model: 'deepseek-v4-flash' }),
+            select: () => {},
+          },
+          whenIdle: async () => {},
+        }
+        await options.setup({}, agent)
+        return {
+          agent,
+          dispose: async () => {
+            disposed += 1
+          },
+        }
+      },
+      persistenceDelete: async (id) => {
+        deletedIds.push(id)
+      },
+    })
+
+    await assert.rejects(
+      () =>
+        harness.clientConn.agent.request(harness.acpSdk.methods.agent.session.fork, {
+          sessionId: 'src-fail-activate',
+          cwd,
+          mcpServers: [],
+        }),
+      /boom in configOptions|Internal error/,
+    )
+    assert.equal(disposed, 1, 'record.close() must dispose the forked agent when activation fails')
+    assert.ok(deletedIds.includes(forkedChildId), 'orphan childId must be deleted even though inherited events mark hasUserActivity() true')
+    await harness.close()
+  })
+})
+
+describe('slash-command abort & concurrency hardening', () => {
+  const makeSlashSession = (fakeAgent, waitForMcpReady) => {
+    const acpSdk = requireDshModuleSync('@agentclientprotocol/sdk')
+    const fakeCtx = {
+      get: (name) =>
+        name === 'commands'
+          ? {
+              get: () => ({ name: 'compact' }),
+              execute: async () => ({ ok: true, message: 'done' }),
+            }
+          : undefined,
+      logger: { warn() {} },
+    }
+    const fakeDeps = { acp: acpSdk, llm: { errorChain: (e) => String(e) } }
+    const session = new IdeaAcpSession(
+      fakeCtx,
+      fakeDeps,
+      '/workspace',
+      { agent: fakeAgent, dispose: async () => {} },
+      {},
+      async () => {},
+    )
+    session.waitForMcpReady = waitForMcpReady
+    return session
+  }
+
+  it('returns cancelled when requestSignal aborts while waiting for MCP servers before slash command', async () => {
+    const controller = new AbortController()
+    const fakeAgent = {
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [] },
+      session: { id: 'sess-slash-abort', seq: 0, header: { cwd: '/workspace' }, snapshotEvents: () => [] },
+    }
+    const session = makeSlashSession(fakeAgent, async (signal) => {
+      await new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          const err = new Error('aborted')
+          err.name = 'AbortError'
+          reject(err)
+        }, { once: true })
+        setTimeout(() => controller.abort(errAbort()), 10)
+      })
+    })
+    const errAbort = () => {
+      const e = new Error('cancelled')
+      e.name = 'AbortError'
+      return e
+    }
+
+    const res = await session.prompt({ prompt: [{ type: 'text', text: '/compact' }] }, false, controller.signal)
+    assert.deepEqual(res, { stopReason: 'cancelled' })
+    assert.equal(session.inflight, undefined)
+  })
+
+  it('throws invalidParams when Desktop becomes busy during MCP wait before slash command', async () => {
+    const fakeAgent = {
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [] },
+      session: { id: 'sess-slash-busy', seq: 0, header: { cwd: '/workspace' }, snapshotEvents: () => [] },
+    }
+    const session = makeSlashSession(fakeAgent, async () => {
+      // Simulate Desktop starting a turn concurrently during MCP wait.
+      fakeAgent.status = 'running'
+    })
+
+    await assert.rejects(
+      () => session.prompt({ prompt: [{ type: 'text', text: '/compact' }] }, false, new AbortController().signal),
+      (err) => err?.code === -32602 && /DSH Desktop/.test(String(err?.data?.details ?? err?.message)),
+    )
+    assert.equal(session.inflight, undefined)
   })
 })

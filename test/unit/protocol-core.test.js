@@ -455,6 +455,33 @@ describe('compaction (compaction/* -> ACP compaction_update)', () => {
       },
     )
   })
+
+  it('correlates fallback compactionId across start, summary, and end when compactionId is omitted', () => {
+    const tracker = createCompactionTracker()
+    const started = tracker.handleEvent({ type: 'compaction/start', seq: 30, data: { turn: null } })
+    assert.equal(started.sessionUpdate, 'compaction_update')
+    assert.equal(started.status, 'in_progress')
+    assert.equal(started.compactionId, 'compaction-30')
+
+    assert.equal(
+      tracker.handleEvent({
+        type: 'compaction/summary',
+        seq: 31,
+        data: { summary: [{ type: 'text', text: 'Fallback summary.' }] },
+      }),
+      undefined,
+    )
+
+    assert.deepEqual(
+      tracker.handleEvent({ type: 'compaction/end', seq: 32, data: { turn: null } }),
+      {
+        sessionUpdate: 'compaction_update',
+        compactionId: 'compaction-30',
+        status: 'completed',
+        summary: [{ type: 'text', text: 'Fallback summary.' }],
+      },
+    )
+  })
 })
 
 describe('plan_update markdown document', () => {

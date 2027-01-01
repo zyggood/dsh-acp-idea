@@ -122,7 +122,7 @@ Supported flags for standalone `acp` mode:
 
 - **JetBrains IntelliJ IDEA (and JetBrains IDEs)**: **2025.3+** with JetBrains AI Assistant / AI Chat enabled (`~/.jetbrains/acp.json` ACP support); **2026.3+** additionally supports configurable `jetbrains_air_ide` MCP tool layouts (router-only / direct / hybrid — all handled automatically).
 - **Node.js**: `>= 22.0.0`.
-- **DeepSeek Harness (`dsh`)**: `0.2.x` (e.g. `0.2.1-rc.3`) and `0.3.0-rc.1+` (verified through `0.3.0-rc.4`).
+- **DeepSeek Harness (`dsh`)**: `0.2.x` (e.g. `0.2.1-rc.3`), `0.3.x`, and `0.4.0-rc.1+` (verified through `0.4.0-rc.1`).
 - **`@agentclientprotocol/sdk`**: `1.4.0` (`agent()` router API), with automatic fallback to `AgentSideConnection` for older SDK builds.
 
 ## Tests

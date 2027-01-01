@@ -167,7 +167,7 @@ npm run test:all
   - 需 **2025.3+** 且启用 JetBrains AI Assistant / AI Chat（原生支持 `~/.jetbrains/acp.json` 自定义 ACP Agent）。
   - **2026.3+** 进一步支持内置 MCP Server（`jetbrains_air_ide`）的工具暴露模式配置（Router-only / 直出 / 混合，本插件均已自适应）。
 - **Node.js**：需 `>= 22.0.0`（`setup-idea.mjs` 会自动检测并在系统存在多版本 Node 时选择 `>= 22` 的可执行文件）。
-- **DSH**：同时兼容 **DSH `0.2.x`**（如 `0.2.1-rc.3`）与 **DSH `0.3.0-rc.1+`**（已验证至 `0.3.0-rc.4`）：
+- **DSH**：同时兼容 **DSH `0.2.x`**（如 `0.2.1-rc.3`）、**DSH `0.3.x`** 与 **DSH `0.4.0-rc.1+`**（已验证至 `0.4.0-rc.1`）：
   - 运行时自动探测 `agent.model`（`0.3.0+` 原生模型句柄 + 1 参 `installModelSelection(agentCtx)`）与 `0.2.x` 的 2 参 `installModelSelection(agentCtx, ref)`。
   - 使用 `brandString` 替代已移除的 `ReasoningEffortId`，并在 `session/new` 中优先用 `ctx.fs.resolve/processPath` 规范化 `cwd`。
   - `initialize` 中的图片能力探测带 3 秒超时保护，避免模型列表网络慢导致 IDEA 启动卡死。

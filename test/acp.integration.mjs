@@ -1163,13 +1163,27 @@ try {
     .join('')
   assert.match(legacyHintText, /DSH\) Desktop/, 'legacy IDEA receives a hint directing the user to DSH Desktop')
 
+  const buildValidCompactionSummary = (session, compactionId, text) => {
+    const userEv = session.snapshotEvents().find((ev) => ev.type === 'user/message')
+    assert.ok(userEv !== undefined, 'expected at least one user/message before compaction/summary')
+    return {
+      compactionId,
+      summary: [{ type: 'text', text }],
+      shadowedRange: { start: userEv.seq, end: userEv.seq },
+      shadowedSeqs: [userEv.seq],
+      shadowedTokenCount: 12,
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    }
+  }
+
   // Verify legacy client without `clientCapabilities.session.compaction` does NOT receive `compaction_update`
   legacyUpdates.length = 0
   legacyAgent.session.append('compaction/start', { compactionId: 'cmp-legacy-1', turn: null })
-  legacyAgent.session.append('compaction/summary', {
-    compactionId: 'cmp-legacy-1',
-    summary: [{ type: 'text', text: 'Should be gated out.' }],
-  })
+  legacyAgent.session.append(
+    'compaction/summary',
+    buildValidCompactionSummary(legacyAgent.session, 'cmp-legacy-1', 'Should be gated out.'),
+  )
   legacyAgent.session.append('compaction/end', { compactionId: 'cmp-legacy-1', turn: null })
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(
@@ -1197,10 +1211,10 @@ try {
   receivedUpdates.length = 0
   const modernAgent = ctx.agents.get(modernSessionId)
   modernAgent.session.append('compaction/start', { compactionId: 'cmp-modern-1', turn: null })
-  modernAgent.session.append('compaction/summary', {
-    compactionId: 'cmp-modern-1',
-    summary: [{ type: 'text', text: 'Condensed prior turns.' }],
-  })
+  modernAgent.session.append(
+    'compaction/summary',
+    buildValidCompactionSummary(modernAgent.session, 'cmp-modern-1', 'Condensed prior turns.'),
+  )
   modernAgent.session.append('compaction/end', { compactionId: 'cmp-modern-1', turn: null })
   await new Promise((r) => setTimeout(r, 40))
   const compactionUpdates = receivedUpdates
